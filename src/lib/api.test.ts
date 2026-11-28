@@ -5,6 +5,7 @@ import {
   applyAppearance,
   BUILT_IN_TASKS,
   errorText,
+  lastCleanedText,
   formatBytes,
   getAppearance,
   getNotActivity,
@@ -150,6 +151,36 @@ describe('afterCleanText', () => {
 
   it('says when nothing is selected', () => {
     expect(afterCleanText(24e9, 0, 30e9)).toBe('Nothing selected yet')
+  })
+})
+
+describe('lastCleanedText', () => {
+  const now = new Date(2026, 10, 29, 15, 0)
+  const clock = (d: Date) => d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+  const day = (d: Date, year = false) =>
+    d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(year ? { year: 'numeric' } : {}) })
+
+  it('says today with the time for a clean earlier today', () => {
+    const when = new Date(2026, 10, 29, 9, 1)
+    expect(lastCleanedText(when.toISOString(), now)).toEqual({ day: day(when), caption: `Today, ${clock(when)}` })
+  })
+
+  it('says yesterday for a clean late the day before, even under 24 hours ago', () => {
+    const when = new Date(2026, 10, 28, 23, 30)
+    expect(lastCleanedText(when.toISOString(), now)).toEqual({
+      day: day(when),
+      caption: `Yesterday, ${clock(when)}`,
+    })
+  })
+
+  it('counts calendar days for an older clean', () => {
+    const when = new Date(2026, 10, 19, 20, 0)
+    expect(lastCleanedText(when.toISOString(), now)).toEqual({ day: day(when), caption: '10 days ago' })
+  })
+
+  it('adds the year for a clean in an earlier year', () => {
+    const when = new Date(2025, 11, 31, 12, 0)
+    expect(lastCleanedText(when.toISOString(), now).day).toBe(day(when, true))
   })
 })
 
