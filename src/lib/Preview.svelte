@@ -23,6 +23,7 @@
     formatBytes,
     headroom,
     afterCleanText,
+    lastCleanedText,
     itemTitle,
     shortPath,
     tildePath,
@@ -531,6 +532,22 @@
     return [...fromDisks, ...scanOnly]
   })
 
+  /**
+   * Before a scan, the first volume's figures row has room beside Available,
+   * so the freed total and last clean sit there. Once a scan fills the row,
+   * the total moves to the "Recently removed" header. Either way it shows once,
+   * in one place, since it covers every volume.
+   */
+  const statsInFigures = $derived(totals !== null && sections.length > 0 && !sections[0].scan)
+
+  /** The newest removal in the loaded history, or null when there is none. */
+  const lastRemoved = $derived(
+    history.reduce<string | null>(
+      (newest, h) => (newest === null || Date.parse(h.time) > Date.parse(newest) ? h.time : newest),
+      null,
+    ),
+  )
+
   async function clean() {
     cleaning = true
     error = null
@@ -837,6 +854,27 @@
             <dd class="caption">{availableCaption(s.disk)}</dd>
           </div>
         {/if}
+        {#if si === 0 && statsInFigures && totals}
+          {@const [tn, tu] = sizeParts(totals.bytes)}
+          <div class="figure-cell">
+            <dt>Freed by Picard</dt>
+            {#if totals.items > 0}
+              <dd class="value"><span class="n">{tn}</span> <span class="u">{tu}</span></dd>
+              <dd class="caption">{freedCaption(totals)}</dd>
+            {:else}
+              <dd class="value"><span class="n">0</span> <span class="u">MB</span></dd>
+              <dd class="caption">Nothing removed yet</dd>
+            {/if}
+          </div>
+          {#if totals.items > 0 && lastRemoved}
+            {@const last = lastCleanedText(lastRemoved, new Date())}
+            <div class="figure-cell">
+              <dt>Last cleaned</dt>
+              <dd class="value"><span class="n">{last.day}</span></dd>
+              <dd class="caption">{last.caption}</dd>
+            </div>
+          {/if}
+        {/if}
         {#if s.scan}
           {@const [fn, fu] = sizeParts(volumeTotal(s.scan))}
           {@const count = volumeCount(s.scan)}
@@ -1097,14 +1135,14 @@
     </div>
   {/if}
 
-  {#if history.length > 0 || totals}
+  {#if history.length > 0 || (totals && !statsInFigures)}
     <section class="history" aria-label="Recently removed">
       <div class="history-head">
         {#if history.length > 0}
           <h2>Recently removed</h2>
         {/if}
         <span class="spacer"></span>
-        {#if totals}
+        {#if totals && !statsInFigures}
           <dl class="freed">
             <div>
               <dt>Freed by Picard</dt>

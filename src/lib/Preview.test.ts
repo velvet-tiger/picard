@@ -6,6 +6,7 @@ import { mockWindows } from '@tauri-apps/api/mocks'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import Preview from './Preview.svelte'
 import {
+  lastCleanedText,
   notifyIgnoreChanged,
   type HistoryEntry,
   type PreviewItem,
@@ -232,6 +233,53 @@ describe('Preview', () => {
     render(Preview)
 
     await waitFor(() => expect(tile('Freed by Picard')).toEqual(['0 MB', 'Nothing removed yet']))
+  })
+
+  it('shows the freed total and last clean beside Available before a scan', async () => {
+    const threeDaysAgo = new Date(Date.now() - 3 * 86_400_000).toISOString()
+    backend({
+      get_totals: () => ({ bytes: 42.3e9, items: 318, since: '2026-09-03T08:30:00Z' }),
+      get_history: () =>
+        [
+          { time: '2026-09-03T08:30:00Z', task: 'node_modules', volume: 'Startup disk', path: API, bytes: 1e9 },
+          { time: threeDaysAgo, task: 'node_modules', volume: 'Startup disk', path: SHOP, bytes: 2e9 },
+        ] satisfies HistoryEntry[],
+    })
+    render(Preview)
+
+    await findFreed('42 GB', '318 items')
+    const day = lastCleanedText(threeDaysAgo, new Date()).day
+    expect(tile('Last cleaned')).toEqual([day, '3 days ago'])
+    // One row with Available, not the history header.
+    const row = screen.getByText('Available', { selector: 'dt' }).closest('dl')!
+    expect(within(row).getByText('Freed by Picard')).toBeInTheDocument()
+    expect(within(row).getByText('Last cleaned')).toBeInTheDocument()
+    expect(screen.getAllByText('Freed by Picard')).toHaveLength(1)
+  })
+
+  it('leaves out the last clean before the first removal', async () => {
+    backend()
+    render(Preview)
+
+    await waitFor(() => expect(tile('Freed by Picard')).toEqual(['0 MB', 'Nothing removed yet']))
+    expect(screen.queryByText('Last cleaned')).not.toBeInTheDocument()
+  })
+
+  it('moves the freed total to the history header once a scan fills the figures', async () => {
+    backend({
+      get_totals: () => ({ bytes: 42.3e9, items: 318, since: '2026-09-03T08:30:00Z' }),
+      get_history: () =>
+        [
+          { time: '2026-09-03T08:30:00Z', task: 'node_modules', volume: 'Startup disk', path: API, bytes: 1e9 },
+        ] satisfies HistoryEntry[],
+    })
+    await renderScanned()
+
+    await findFreed('42 GB', '318 items')
+    const header = screen.getByRole('region', { name: 'Recently removed' })
+    expect(within(header).getByText('Freed by Picard')).toBeInTheDocument()
+    expect(screen.getAllByText('Freed by Picard')).toHaveLength(1)
+    expect(screen.queryByText('Last cleaned')).not.toBeInTheDocument()
   })
 
   it("shows each volume's size and available space in its own section", async () => {

@@ -548,6 +548,27 @@ export function afterCleanText(freeBytes: number, selectedBytes: number, thresho
   return `Up to ${formatBytes(after)} free after this clean${short}`
 }
 
+/**
+ * The Clean tab's "Last cleaned" figure for a removal at `time`: the day as
+ * "29 Nov" (with the year when it is not this year), and a caption that says
+ * how long ago, in calendar days on the local clock.
+ */
+export function lastCleanedText(time: string, now: Date): { day: string; caption: string } {
+  const when = new Date(time)
+  const sameYear = when.getFullYear() === now.getFullYear()
+  const day = when.toLocaleDateString(undefined, {
+    day: 'numeric',
+    month: 'short',
+    ...(sameYear ? {} : { year: 'numeric' }),
+  })
+  const midnight = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  const days = Math.round((midnight(now) - midnight(when)) / 86_400_000)
+  const clock = when.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+  if (days <= 0) return { day, caption: `Today, ${clock}` }
+  if (days === 1) return { day, caption: `Yesterday, ${clock}` }
+  return { day, caption: `${days} days ago` }
+}
+
 /** Every age a task holds, so the window can check them before saving. */
 export function taskAges(task: Task): AgeText[] {
   switch (task.type) {
