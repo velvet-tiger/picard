@@ -19,8 +19,14 @@
 //! remote branches. `GitCmd::nested_checkout_problem` lists the conditions.
 //!
 //! Each folder is judged again just before it is removed.
+//!
+//! Activity is measured over the whole git checkout, not only the folder that
+//! holds the output. A Laravel app keeps `public/build` in a `public/` folder
+//! that almost never changes, while the work happens in `app/` and `tests/`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -83,6 +89,16 @@ fn holds_file(dir: &Path, parts: &[&str]) -> bool {
     is_file(&at.join(file))
 }
 
+/// What one pass learns about each folder, so sibling targets share one git
+/// call and a large checkout is walked once.
+#[derive(Default)]
+struct ActivityCache {
+    /// Project folder to the folder whose activity counts for it.
+    roots: HashMap<PathBuf, Result<PathBuf, String>>,
+    /// Activity root to how long it has been idle.
+    idle: HashMap<PathBuf, Option<Duration>>,
+}
+
 pub struct BuildOutput {
     git: GitCmd,
     dirs: Vec<String>,
@@ -96,6 +112,75 @@ impl BuildOutput {
             git,
             dirs,
             stale_after,
+        }
+    }
+
+    /// The folder whose activity decides whether `project` is idle: the top
+    /// of its git checkout, or `project` itself outside any repo. A worktree
+    /// or submodule is its own checkout, so its own work counts for it.
+    fn activity_root(&self, project: &Path) -> Result<PathBuf, String> {
+        match self.git.in_repo(project) {
+            Ok(false) => Ok(project.to_path_buf()),
+            Ok(true) => {
+                let args = ["rev-parse", "--path-format=absolute", "--show-toplevel"];
+                let top = self
+                    .git
+                    .output(project, &args)
+                    .map_err(|e| format!("cannot find its checkout root: {e:#}"))?;
+                let top = top.trim_end_matches('\n');
+                if top.is_empty() {
+                    return Err("git gave no checkout root for it".to_string());
+                }
+                Ok(PathBuf::from(top))
+            }
+            Err(e) => Err(format!("{e:#}")),
+        }
+    }
+
+    /// How long `project` and the checkout around it have both been
+    /// untouched, the shorter of the two. `Ok(None)` if a newest file could
+    /// not be read or lies in the future, which counts as not idle.
+    ///
+    /// `project` is read first. It is cheap, and spares running git for
+    /// every project that is still in use.
+    fn idle_in_checkout(
+        &self,
+        project: &Path,
+        ctx: &Ctx,
+        names: &[&str],
+        cache: &mut ActivityCache,
+    ) -> Result<Option<Duration>, String> {
+        let Some(own) = idle_for(project, ctx, names) else {
+            return Ok(None);
+        };
+        if own < self.stale_after.duration() {
+            return Ok(Some(own));
+        }
+        let root = cache
+            .roots
+            .entry(project.to_path_buf())
+            .or_insert_with(|| self.activity_root(project))
+            .clone()?;
+        let checkout = *cache
+            .idle
+            .entry(root.clone())
+            .or_insert_with(|| idle_for(&root, ctx, names));
+        Ok(checkout.map(|idle| idle.min(own)))
+    }
+
+    /// Why candidate `c` must now be kept because its checkout is no longer
+    /// idle, or `None` if it may still go. The scan's verdict can be minutes
+    /// old by the time a folder is reached.
+    fn no_longer_idle(&self, c: &Candidate, ctx: &Ctx) -> Option<String> {
+        let Some(project) = c.path.parent() else {
+            return Some("has no parent folder".to_string());
+        };
+        let names: Vec<&str> = self.dirs.iter().map(String::as_str).collect();
+        let mut cache = ActivityCache::default();
+        match self.idle_in_checkout(project, ctx, &names, &mut cache) {
+            Ok(Some(idle)) if idle >= self.stale_after.duration() => None,
+            Ok(_) => Some("the project changed since the scan, or could not be read".to_string()),
+            Err(why) => Some(why),
         }
     }
 
@@ -190,6 +275,7 @@ impl CleanupTask for BuildOutput {
     fn scan(&self, ctx: &Ctx) -> Result<Vec<Candidate>> {
         let names: Vec<&str> = self.dirs.iter().map(String::as_str).collect();
         let mut found = Vec::new();
+        let mut cache = ActivityCache::default();
         for (project, target) in find_pairs(ctx, &[], &names, SEARCH_DEPTH) {
             if ctx.stopped() {
                 break;
@@ -198,13 +284,16 @@ impl CleanupTask for BuildOutput {
                 log::debug!("build_output: skipping {}: {why}", target.display());
                 continue;
             }
-            // Staleness first: it is cheap, and it spares running git for
-            // every project that is still in use.
-            let idle = match idle_for(&project, ctx, &names) {
-                Some(idle) if idle >= self.stale_after.duration() => {
+            // Staleness before vouching: most projects in use stop here.
+            let idle = match self.idle_in_checkout(&project, ctx, &names, &mut cache) {
+                Ok(Some(idle)) if idle >= self.stale_after.duration() => {
                     Age::describe(idle, self.stale_after.unit)
                 }
-                _ => continue,
+                Ok(_) => continue,
+                Err(why) => {
+                    log::debug!("build_output: keeping {}: {why}", target.display());
+                    continue;
+                }
             };
             let Some(name) = target.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -238,7 +327,11 @@ impl CleanupTask for BuildOutput {
                 report.halted = Some("the volume is no longer mounted".to_string());
                 break;
             }
-            let why = match self.judge_again(c, ctx.stop) {
+            let checked = match self.no_longer_idle(c, ctx) {
+                Some(why) => Err(why),
+                None => self.judge_again(c, ctx.stop),
+            };
+            let why = match checked {
                 Err(why) => Some(why),
                 Ok(_) if clone_written_during_run(c, ctx) => {
                     Some("a repo in it changed since the run started".to_string())
@@ -982,6 +1075,80 @@ mod tests {
         fx.age("p", 60);
         let found = task().scan(&fx.ctx()).unwrap();
         assert_eq!(names(&found, &fx.root), vec!["p/dist"]);
+    }
+
+    /// A Laravel-style repo at `rel`: `public/index.php` is committed, and
+    /// `public/build` is ignored output. Everything is 60 days old.
+    fn laravel(fx: &Fixture, rel: &str) -> PathBuf {
+        let dir = repo(fx, rel);
+        fx.file(&format!("{rel}/public/index.php"), 1);
+        fx.file(&format!("{rel}/app/Foo.php"), 1);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "app"]);
+        fx.file(&format!("{rel}/public/build/assets/app.js"), 1);
+        fx.age(rel, 60);
+        dir
+    }
+
+    #[test]
+    fn output_below_the_root_of_an_idle_checkout_is_offered() {
+        let fx = Fixture::new(&[]);
+        laravel(&fx, "l");
+        let found = task().scan(&fx.ctx()).unwrap();
+        assert_eq!(names(&found, &fx.root), vec!["l/public/build"]);
+        assert_eq!(found[0].reason, "ignored by git, untouched for 60 days");
+    }
+
+    /// `public/` itself is idle, but the checkout around it is not.
+    #[test]
+    fn work_elsewhere_in_the_checkout_keeps_output_below_the_root() {
+        let fx = Fixture::new(&[]);
+        laravel(&fx, "l");
+        fx.file("l/app/Foo.php", 2);
+        assert!(task().scan(&fx.ctx()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn run_keeps_output_when_the_checkout_changed_since_the_scan() {
+        let fx = Fixture::new(&[]);
+        laravel(&fx, "l");
+        let ctx = fx.ctx();
+        let t = task();
+        let found = t.scan(&ctx).unwrap();
+        assert_eq!(names(&found, &fx.root), vec!["l/public/build"]);
+        fx.file("l/app/Foo.php", 2);
+        fx.age_by("l/app/Foo.php", std::time::Duration::from_secs(10 * 60));
+        let report = t.run(&ctx, &found);
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert_eq!(
+            report.failed[0].1,
+            "the project changed since the scan, or could not be read"
+        );
+        assert!(fx.root.join("l/public/build/assets/app.js").exists());
+    }
+
+    /// A worktree in `.claude/worktrees/` is a checkout of its own. Its work
+    /// counts for its output, though that folder is agent config to the repo
+    /// around it.
+    #[test]
+    fn a_worktree_in_agent_config_is_judged_by_its_own_activity() {
+        let fx = Fixture::new(&[]);
+        let dir = repo(&fx, "p");
+        let wt = dir.join(".claude/worktrees/w");
+        git(
+            &dir,
+            &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+        );
+        fx.file("p/.claude/worktrees/w/public/index.php", 1);
+        fx.file("p/.claude/worktrees/w/public/build/a.js", 1);
+        fx.age("p", 60);
+        let found = task().scan(&fx.ctx()).unwrap();
+        assert_eq!(
+            names(&found, &fx.root),
+            vec!["p/.claude/worktrees/w/public/build"]
+        );
+        fx.file("p/.claude/worktrees/w/src/edit.js", 1);
+        assert!(task().scan(&fx.ctx()).unwrap().is_empty());
     }
 
     #[test]
