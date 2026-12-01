@@ -6,6 +6,16 @@ All notable changes to Picard are recorded here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-01
+
+### Added
+
+- Before a scan, the Clean tab shows Freed by Picard and Last cleaned beside Available. Last cleaned gives the day of the newest removal and how long ago it was.
+
+### Fixed
+
+- `build_output` judges idleness across the whole git checkout. Before, an output folder such as `public/build` was judged only by its parent folder, so work elsewhere in the checkout never counted. Picard also checks idleness again just before each removal.
+
 ## [1.1.0] - 2026-11-28
 
 ### Added
@@ -257,6 +267,7 @@ and removes build output and finished work when a drive runs low.
 - Disk image volume test (a918137).
 - Vitest tests for `api.ts`, Preview and Settings (5eeb28a).
 
+[1.2.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.2.0
 [1.1.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.1.0
 [1.0.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.0.0
 [0.10.0]: https://github.com/velvet-tiger/picard/releases/tag/v0.10.0
