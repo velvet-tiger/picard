@@ -6,6 +6,13 @@ All notable changes to Picard are recorded here. The format follows
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-04
+
+### Added
+
+- The Upcoming tab shows what becomes cleanable over the next week if nothing changes. Each drive has four rows: within 1 hour, 1 to 6 hours, 6 to 24 hours and 1 to 7 days. Press **Scan** on the Clean tab first. Ignored folders are listed but never counted.
+- Each scan records when each candidate becomes cleanable. It also runs a second pass with the clock a week ahead, which fills the Upcoming tab.
+
 ## [1.2.0] - 2026-12-01
 
 ### Added
@@ -267,6 +274,7 @@ and removes build output and finished work when a drive runs low.
 - Disk image volume test (a918137).
 - Vitest tests for `api.ts`, Preview and Settings (5eeb28a).
 
+[1.3.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.3.0
 [1.2.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.2.0
 [1.1.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.1.0
 [1.0.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.0.0
