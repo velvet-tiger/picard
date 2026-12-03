@@ -416,7 +416,9 @@ impl GitWorktrees {
         let wait = match standing {
             Standing::Done(how) if idle >= self.min_idle => {
                 let why = format!("{how}, idle {}", format_idle(idle));
-                return Some((why, newest + self.min_idle));
+                // A config may set `min_idle` above `stale_after`. Then the
+                // arm below already offers it at `stale_after`.
+                return Some((why, newest + self.min_idle.min(stale)));
             }
             Standing::Done(_) => Wait::Pushed,
             Standing::Elsewhere(wait) => *wait,
@@ -2005,6 +2007,10 @@ mod tests {
             "{}",
             found[0].reason
         );
+        assert_near(
+            found[0].eligible_at.unwrap(),
+            SystemTime::now() - days(20) + days(14),
+        );
         let report = t.run(&ctx, &found);
         assert_eq!(report.removed.len(), 1, "{report:?}");
         assert!(!wt.exists());
@@ -2035,6 +2041,47 @@ mod tests {
         let wt = partly_deleted(&fx, &r, "half");
         std::fs::remove_file(wt.join("second")).unwrap();
         assert!(task(14, vec![]).scan(&fx.ctx()).unwrap().is_empty());
+    }
+
+    /// The same deletion moves the moment it becomes eligible: a scan with a
+    /// clock 15 days ahead finds it due 14 days after the deletion.
+    #[test]
+    fn a_deletion_just_now_makes_a_partly_deleted_worktree_eligible_later() {
+        let fx = Fixture::new(&[]);
+        let r = repo(&fx);
+        commit(&r, "second");
+        let wt = partly_deleted(&fx, &r, "half");
+        std::fs::remove_file(wt.join("second")).unwrap();
+        let mut ctx = fx.ctx();
+        ctx.now += days(15);
+        let found = task(14, vec![]).scan(&ctx).unwrap();
+        assert_eq!(names(&found), vec!["half"]);
+        assert_near(found[0].eligible_at.unwrap(), SystemTime::now() + days(14));
+    }
+
+    /// With `min_idle` above `stale_after`, a done worktree is offered at
+    /// `stale_after`, so that is when it becomes eligible.
+    #[test]
+    fn a_done_worktree_with_min_idle_above_stale_after_is_eligible_at_stale_after() {
+        let fx = Fixture::new(&[]);
+        let r = repo(&fx);
+        let wt = worktree(&r, "done");
+        git(&r, &["branch", "other", "done"]);
+        age(&fx, &wt, 2);
+        let used = InUse::from_cwds(vec![]);
+        let hour = Duration::from_secs(3_600);
+        let t = GitWorktrees::new(
+            GitCmd::default(),
+            hour,
+            days(1),
+            Arc::new(move || Ok(used.clone())),
+        );
+        let found = t.scan(&fx.ctx()).unwrap();
+        assert_eq!(names(&found), vec!["done"]);
+        assert_near(
+            found[0].eligible_at.unwrap(),
+            SystemTime::now() - days(2) + hour,
+        );
     }
 
     /// With no file left there is no file mtime. It must still be found.

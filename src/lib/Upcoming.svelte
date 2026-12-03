@@ -4,7 +4,10 @@
   // never scans itself. It follows the store as the Clean tab does.
   import {
     getLastPreview,
+    getProtection,
     onPreviewChanged,
+    onIgnoreChanged,
+    recountForecast,
     errorText,
     forecastWindowLabel,
     cleanableFromText,
@@ -26,6 +29,10 @@
 
   const key = (mount: string, hours: number) => `${mount}\u0000${hours}`
 
+  /**
+   * Shows the stored scans, then checks them against the ignore list, which
+   * may have changed since they were stored.
+   */
   async function load() {
     const call = ++loads
     try {
@@ -33,11 +40,38 @@
       if (call !== loads) return
       volumes = found
       error = null
+      await refreshProtection()
     } catch (e) {
       if (call === loads) error = errorText(e)
     } finally {
       if (call === loads) loaded = true
     }
+  }
+
+  let refreshCalls = 0
+
+  /**
+   * Asks the backend how the ignore list protects every listed item, as the
+   * Clean tab does, and counts the windows again. Cheap: no scan runs.
+   */
+  async function refreshProtection() {
+    const items = volumes.flatMap((v) => [
+      ...v.forecast.windows.flatMap((w) => w.items),
+      ...v.forecast.every_run,
+    ])
+    if (items.length === 0) return
+    const call = ++refreshCalls
+    const found = await getProtection(items.map((i) => i.path))
+    // Only the newest reply read the config after every change before it.
+    if (call !== refreshCalls) return
+    if (found.length !== items.length) {
+      throw new Error(`get_protection returned ${found.length} answers for ${items.length} items`)
+    }
+    items.forEach((item, n) => {
+      item.ignored = found[n] === 'ignored'
+      item.holds_ignored = found[n] === 'holds_ignored'
+    })
+    for (const v of volumes) recountForecast(v.forecast)
   }
 
   /** "14:02" for a scan today, "21 Oct, 14:02" for an older one. */
@@ -53,7 +87,7 @@
   function itemNote(i: ForecastItem): string {
     if (i.ignored) return 'ignored, never cleaned'
     if (i.holds_ignored) return 'holds an ignored folder, never cleaned'
-    if (i.eligible_at === null) return 'every clean'
+    if (i.eligible_at === null) return TASK_LABELS[i.task] ?? i.task
     return `from ${cleanableFromText(i.eligible_at, new Date())}`
   }
 
@@ -67,6 +101,13 @@
       unlisten.then((stop) => stop())
     }
   })
+
+  // An Ignore or Unignore on the Clean or Settings tab changes what counts.
+  $effect(() =>
+    onIgnoreChanged(() => {
+      refreshProtection().catch((e) => (error = errorText(e)))
+    }),
+  )
 
   load()
 </script>
@@ -85,7 +126,7 @@
   {/if}
 
   {#if loaded && volumes.length === 0 && !error}
-    <p class="empty">No scan yet. Press Scan on the Clean tab, then come back here.</p>
+    <p class="empty">No current scan. Press Scan on the Clean tab, then come back here.</p>
   {/if}
 
   {#each volumes as v, vi (v.mount)}
@@ -101,51 +142,65 @@
         <p class="error">Could not forecast {TASK_LABELS[e.task] ?? e.task}: {e.error}</p>
       {/each}
 
-      <div class="ledger" role="table" aria-label="{v.name} upcoming">
-        <div class="window head-row" role="row">
-          <span></span>
-          <span role="columnheader">Becomes cleanable</span>
-          <span role="columnheader" class="num">New items</span>
-          <span role="columnheader" class="num">New size</span>
-          <span role="columnheader" class="num">Running total</span>
-        </div>
+      <!-- Column names for sighted readers. Each figure also has its own hidden name. -->
+      <div class="window col-heads" aria-hidden="true">
+        <span></span>
+        <span>Becomes cleanable</span>
+        <span class="num">New items</span>
+        <span class="num">New size</span>
+        <span class="num">Running total</span>
+      </div>
+      <ul class="windows" aria-label="{v.name} upcoming">
         {#each windows as w, wi (w.hours)}
           {@const k = key(v.mount, w.hours)}
           {@const label = forecastWindowLabel(wi === 0 ? 0 : windows[wi - 1].hours, w.hours)}
           {@const listId = `upcoming-${vi}-${wi}`}
-          <div class="window" role="row">
-            <button
-              class="toggle"
-              aria-expanded={open[k] ?? false}
-              aria-controls={listId}
-              aria-label="{label} list"
-              disabled={w.items.length === 0}
-              onclick={() => (open[k] = !open[k])}
-              ><svg class="chevron" class:open={open[k]} viewBox="0 0 16 16" aria-hidden="true"
-                ><path d="M6 3l5 5-5 5" /></svg
-              ></button
-            >
-            <span role="rowheader" class="label">{label}</span>
-            <span role="cell" class="num">{w.count}</span>
-            <span role="cell" class="num size">{w.count > 0 ? w.bytes_text : '–'}</span>
-            <span role="cell" class="num size total">{w.total_text}</span>
-          </div>
-          <div id={listId} class="items" hidden={!open[k]}>
-            <ul>
-              {#each w.items as i}
-                <li class="item" class:excluded={isProtected(i)} title={tildePath(i.path)}>
-                  <span class="text">
-                    <span class="title">{itemTitle(i.task, i.path)}</span>
-                    <span class="reason">{itemNote(i)}</span>
-                    <span class="path">{shortPath(i.path)}</span>
-                  </span>
-                  <span class="size">{i.size_text}</span>
-                </li>
-              {/each}
-            </ul>
-          </div>
+          <li>
+            <div class="window">
+              <button
+                class="toggle"
+                aria-expanded={open[k] ?? false}
+                aria-controls={listId}
+                aria-label="{label} list"
+                disabled={w.items.length === 0}
+                onclick={() => (open[k] = !open[k])}
+                ><svg class="chevron" class:open={open[k]} viewBox="0 0 16 16" aria-hidden="true"
+                  ><path d="M6 3l5 5-5 5" /></svg
+                ></button
+              >
+              <h3 class="label">{label}</h3>
+              <dl class="figures">
+                <div>
+                  <dt class="sr-only">New items</dt>
+                  <dd class="num">{w.count}</dd>
+                </div>
+                <div>
+                  <dt class="sr-only">New size</dt>
+                  <dd class="num size">{w.count > 0 ? w.bytes_text : '–'}</dd>
+                </div>
+                <div>
+                  <dt class="sr-only">Running total</dt>
+                  <dd class="num size total">{w.total_text}</dd>
+                </div>
+              </dl>
+            </div>
+            <div id={listId} class="items" hidden={!open[k]}>
+              <ul>
+                {#each w.items as i}
+                  <li class="item" class:excluded={isProtected(i)} title={tildePath(i.path)}>
+                    <span class="text">
+                      <span class="title">{itemTitle(i.task, i.path)}</span>
+                      <span class="reason">{itemNote(i)}</span>
+                      <span class="path">{shortPath(i.path)}</span>
+                    </span>
+                    <span class="size">{i.size_text}</span>
+                  </li>
+                {/each}
+              </ul>
+            </div>
+          </li>
         {/each}
-      </div>
+      </ul>
 
       {#if v.forecast.every_run.length > 0}
         <section class="every-run" aria-label="Included in every clean">
@@ -158,7 +213,7 @@
               <li class="item" class:excluded={isProtected(i)} title={tildePath(i.path)}>
                 <span class="text">
                   <span class="title">{itemTitle(i.task, i.path)}</span>
-                  <span class="reason">{TASK_LABELS[i.task] ?? i.task}</span>
+                  <span class="reason">{itemNote(i)}</span>
                 </span>
                 <span class="size">{i.size_text}</span>
               </li>
@@ -222,14 +277,32 @@
     padding: var(--space-2xs) 0;
     border-top: var(--rule-hair) solid var(--color-rule);
   }
-  .head-row {
+  .col-heads {
     color: var(--color-muted);
     font-size: var(--text-xs);
     font-weight: 500;
     border-top: 0;
   }
   .label {
+    font-size: inherit;
     font-weight: 500;
+  }
+  /* The figures sit in the row's own grid columns. */
+  .figures,
+  .figures div {
+    display: contents;
+  }
+  .figures dd {
+    margin: 0;
+  }
+  /* Named for screen readers, hidden on screen: the column heads show it. */
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .num {
     font-family: var(--font-mono);
@@ -237,7 +310,7 @@
     text-align: right;
     white-space: nowrap;
   }
-  .head-row .num {
+  .col-heads .num {
     font-family: inherit;
   }
   .total {
@@ -287,7 +360,8 @@
   .items {
     padding: 0 0 var(--space-xs) calc(var(--toggle-size) + var(--space-xs));
   }
-  li + li {
+  .items li + li,
+  .every-run li + li {
     border-top: var(--rule-hair) solid var(--color-rule-2);
   }
   /* name, when and path | size */

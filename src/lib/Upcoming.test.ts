@@ -1,11 +1,17 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
 // The Tauri mock does not deliver `emitTo('main', …)` to a window's listener,
 // so these tests send the global event. The Rust side targets the window.
 import { emit } from '@tauri-apps/api/event'
 import { mockWindows } from '@tauri-apps/api/mocks'
 import { afterEach, describe, expect, it } from 'vitest'
 import Upcoming from './Upcoming.svelte'
-import type { ForecastItem, ForecastWindow, VolumePreview } from './api'
+import {
+  notifyIgnoreChanged,
+  type ForecastItem,
+  type ForecastWindow,
+  type Protection,
+  type VolumePreview,
+} from './api'
 import { fakeBackend, type Handler } from './fake-backend'
 
 const SOON = '/Users/a/w/shop/web/node_modules'
@@ -75,22 +81,29 @@ function volumes(): VolumePreview[] {
   ]
 }
 
+/** KEPT is ignored, and so is anything in `alsoIgnored`. */
+const protection =
+  (alsoIgnored: string[] = []) =>
+  (args: Record<string, unknown>): Protection[] =>
+    (args.paths as string[]).map((p) => (p === KEPT || alsoIgnored.includes(p) ? 'ignored' : null))
+
 function backend(handlers: Record<string, Handler> = {}) {
   mockWindows('main')
   return fakeBackend({
     get_last_preview: () => volumes(),
+    get_protection: protection(),
     ...handlers,
   })
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 0))
 
-/** The cells of the row named `label`, with whitespace collapsed. */
+/** New items, new size and running total of the window named `label`. */
 function row(label: string): string[] {
-  const header = screen.getByRole('rowheader', { name: label })
-  return within(header.parentElement!)
-    .getAllByRole('cell')
-    .map((c) => c.textContent!.replace(/\s+/g, ' ').trim())
+  const heading = screen.getByRole('heading', { name: label })
+  return within(heading.parentElement!)
+    .getAllByRole('definition')
+    .map((d) => d.textContent!.replace(/\s+/g, ' ').trim())
 }
 
 describe('Upcoming', () => {
@@ -103,7 +116,7 @@ describe('Upcoming', () => {
     const { sent } = backend({ get_last_preview: () => [] })
     render(Upcoming)
     expect(
-      await screen.findByText('No scan yet. Press Scan on the Clean tab, then come back here.'),
+      await screen.findByText('No current scan. Press Scan on the Clean tab, then come back here.'),
     ).toBeInTheDocument()
     expect(sent('get_last_preview')).toHaveLength(1)
   })
@@ -151,11 +164,52 @@ describe('Upcoming', () => {
     expect(screen.getByRole('button', { name: '1 to 6 hours list' })).toBeDisabled()
   })
 
+  it('names each figure for screen readers', async () => {
+    backend()
+    render(Upcoming)
+    await screen.findByText('Macintosh HD')
+    const heading = screen.getByRole('heading', { name: 'Within 1 hour' })
+    const names = within(heading.parentElement!)
+      .getAllByRole('term')
+      .map((t) => t.textContent)
+    expect(names).toEqual(['New items', 'New size', 'Running total'])
+  })
+
+  it('counts again when a folder is ignored on another tab', async () => {
+    let ignored: string[] = []
+    backend({ get_protection: (args) => protection(ignored)(args) })
+    render(Upcoming)
+    await screen.findByText('Macintosh HD')
+    expect(row('Within 1 hour')).toEqual(['1', '2.0 GB', '2.0 GB'])
+
+    ignored = [SOON]
+    notifyIgnoreChanged({ path: SOON, ignored: true, source: 'clean' })
+    await waitFor(() => expect(row('Within 1 hour')).toEqual(['0', '–', '0 MB']))
+    expect(row('1 to 7 days')).toEqual(['1', '1.0 GB', '1.0 GB'])
+  })
+
+  it('checks a stored scan against the ignore list when it loads', async () => {
+    backend({ get_protection: protection([LATER]) })
+    render(Upcoming)
+    await screen.findByText('Macintosh HD')
+    await waitFor(() => expect(row('1 to 7 days')).toEqual(['0', '–', '2.0 GB']))
+  })
+
+  it('marks an ignored item in the every-clean list', async () => {
+    backend({ get_protection: protection(['uv cache']) })
+    render(Upcoming)
+    const section = await screen.findByRole('region', { name: 'Included in every clean' })
+    await waitFor(() =>
+      expect(within(section).getByText('ignored, never cleaned')).toBeInTheDocument(),
+    )
+  })
+
   it('lists items due on every clean apart, and reports a failed forecast', async () => {
     backend()
     render(Upcoming)
     const section = await screen.findByRole('region', { name: 'Included in every clean' })
     expect(within(section).getByText('uv cache')).toBeInTheDocument()
+    expect(within(section).getByText('Tool caches')).toBeInTheDocument()
     expect(within(section).getByText('up to 2.6 GB')).toBeInTheDocument()
     expect(screen.getByText('Could not forecast Git worktrees: lsof broke')).toBeInTheDocument()
   })
@@ -164,12 +218,12 @@ describe('Upcoming', () => {
     let stored: VolumePreview[] = []
     const { sent } = backend({ get_last_preview: () => stored })
     render(Upcoming)
-    await screen.findByText(/No scan yet/)
+    await screen.findByText(/No current scan/)
     stored = volumes()
     await emit('preview-changed')
     expect(await screen.findByText('Macintosh HD')).toBeInTheDocument()
     expect(sent('get_last_preview')).toHaveLength(2)
-    expect(screen.queryByText(/No scan yet/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/No current scan/)).not.toBeInTheDocument()
   })
 
   it('shows an error when the stored scan cannot be read', async () => {
@@ -180,6 +234,6 @@ describe('Upcoming', () => {
     })
     render(Upcoming)
     expect(await screen.findByText('store is busy')).toBeInTheDocument()
-    expect(screen.queryByText(/No scan yet/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/No current scan/)).not.toBeInTheDocument()
   })
 })

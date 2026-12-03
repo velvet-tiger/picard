@@ -18,6 +18,7 @@ use chrono::Utc;
 use crate::config::Config;
 use crate::disk;
 use crate::env::ToolEnv;
+use crate::forecast::{self, Forecast};
 use crate::history::{self, Entry};
 use crate::tasks::{
     self, Candidate, CleanupTask, Ctx, IgnoreList, Notice, Protected, Removed, SizeCache, Stop,
@@ -396,10 +397,12 @@ pub fn preview_volume(
 /// once `stop` returns true.
 ///
 /// The context built here carries a clock in the future. It must never reach
-/// `run_tasks` or any task's `run`. Each removal checks idleness again against
-/// its own `ctx.now`, so a future clock would remove folders early. So the
-/// context is built and dropped inside this function, and only candidates
-/// leave it. Build fresh tasks too: `GitWorktrees::scan` records state for
+/// `run_tasks` or any task's `run`. Not every removal checks idleness again
+/// against its own `ctx.now`, so a future clock, or a candidate judged by
+/// one, could remove folders early. So the context and its candidates live
+/// and die inside this function. Only the `Forecast` view leaves it, which
+/// holds no `Candidate` and so cannot be passed to a removal. `now` is the
+/// real scan time that the windows count from. Build fresh tasks too: `GitWorktrees::scan` records state for
 /// `notices`, and a forecast must not disturb the real scan's tasks.
 pub fn forecast_volume(
     config: &Config,
@@ -409,7 +412,7 @@ pub fn forecast_volume(
     stop: Stop,
     now: SystemTime,
     horizon: Duration,
-) -> Result<Vec<TaskScan>> {
+) -> Result<Forecast> {
     let exclude = tasks::build_exclude(&config.exclude)?;
     let future = now + horizon;
     let ctx = Ctx::for_volume(volume, &exclude, future, sizes)
@@ -418,7 +421,7 @@ pub fn forecast_volume(
         .with_stop(stop);
     let tasks = tasks::from_config(&config.tasks, env, &config.tools);
     let ignore = IgnoreList::new(&config.ignore);
-    let scans = tasks
+    let scans: Vec<TaskScan> = tasks
         .iter()
         .take_while(|_| !ctx.stopped())
         .map(|t| scan_task(t.as_ref(), &ctx, &ignore))
@@ -426,7 +429,7 @@ pub fn forecast_volume(
     if ctx.stopped() {
         return Err(ScanStopped.into());
     }
-    Ok(scans)
+    Ok(forecast::forecast_view(&scans, now))
 }
 
 /// Re-reads the `ignore` list from the config file during a run.
@@ -936,12 +939,18 @@ mod tests {
 
         let week = Duration::from_secs(7 * 86_400);
         let ahead = forecast_volume(&config, &volume, &sizes, &env, &|| false, now, week).unwrap();
-        let found = ahead[0].result.as_ref().unwrap();
-        assert_eq!(found.len(), 1, "{found:?}");
+        let found: Vec<_> = ahead.windows.iter().flat_map(|w| &w.items).collect();
+        assert_eq!(found.len(), 1, "{ahead:?}");
+        assert_eq!(
+            ahead.windows[3].items.len(),
+            1,
+            "two days ahead is day 1 to 7"
+        );
         assert!(found[0].path.ends_with("soon/node_modules"));
+        assert!(ahead.every_run.is_empty() && ahead.errors.is_empty());
         let in_two_days = now + Duration::from_secs(2 * 86_400);
-        crate::tasks::test_support::assert_near(found[0].eligible_at.unwrap(), in_two_days);
-        assert!(ahead[0].notices.is_empty());
+        let at = SystemTime::from(found[0].eligible_at.unwrap());
+        crate::tasks::test_support::assert_near(at, in_two_days);
         assert!(fx.root.join("soon/node_modules").exists());
     }
 

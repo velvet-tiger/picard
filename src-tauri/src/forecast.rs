@@ -7,6 +7,7 @@
 //! there. `forecast_view` sorts those candidates into windows measured from
 //! the real scan time. See `runner::forecast_volume` for the scan itself.
 
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
@@ -114,18 +115,39 @@ pub fn forecast_view(scans: &[TaskScan], now: SystemTime) -> Forecast {
             }
         }
     }
-    let mut running = 0u64;
     for window in &mut forecast.windows {
         window.items.sort_by_key(|i| i.eligible_at);
-        let open: Vec<&ForecastItem> = window.items.iter().filter(|i| !i.protected()).collect();
-        window.count = open.len();
-        window.bytes = open.iter().map(|i| i.bytes).sum();
-        window.bytes_text = disk::format_bytes(window.bytes);
-        running = running.saturating_add(window.bytes);
-        window.total_bytes = running;
-        window.total_text = disk::format_bytes(running);
     }
+    forecast.recount();
     forecast
+}
+
+impl Forecast {
+    /// Sets each window's count, bytes and running total from its items,
+    /// leaving out protected items.
+    fn recount(&mut self) {
+        let mut running = 0u64;
+        for window in &mut self.windows {
+            let open: Vec<&ForecastItem> = window.items.iter().filter(|i| !i.protected()).collect();
+            window.count = open.len();
+            window.bytes = open.iter().map(|i| i.bytes).sum();
+            window.bytes_text = disk::format_bytes(window.bytes);
+            running = running.saturating_add(window.bytes);
+            window.total_bytes = running;
+            window.total_text = disk::format_bytes(running);
+        }
+    }
+
+    /// Drops `gone` and everything under it, for a folder sent to the Trash
+    /// after the scan, and counts the windows again.
+    pub fn forget(&mut self, gone: &Path) {
+        let kept = |i: &ForecastItem| !Path::new(&i.path).starts_with(gone);
+        for window in &mut self.windows {
+            window.items.retain(kept);
+        }
+        self.every_run.retain(kept);
+        self.recount();
+    }
 }
 
 /// The index of the window `at` falls in, or `None` if it is at or before
@@ -291,6 +313,28 @@ mod tests {
         assert_eq!(f.every_run[0].eligible_at, None);
         assert!(f.windows.iter().all(|w| w.items.is_empty()));
         assert_eq!(f.windows[3].total_bytes, 0);
+    }
+
+    #[test]
+    fn forgetting_a_folder_drops_it_and_what_is_under_it_and_counts_again() {
+        let n = now();
+        let s = scan(
+            "git_worktrees",
+            vec![
+                cand("/w/stuck", 1_000, Some(n + HOUR / 2)),
+                cand("/w/stuck/inner", 2_000, Some(n + 3 * HOUR)),
+                cand("/w/stuckish", 4_000, Some(n + 3 * HOUR)),
+                cand("/w/stuck/cache", 8_000, None),
+            ],
+        );
+        let mut f = forecast_view(&[s], n);
+        f.forget(Path::new("/w/stuck"));
+        assert!(f.windows[0].items.is_empty());
+        assert_eq!(paths(&f.windows[1]), vec!["/w/stuckish"]);
+        assert!(f.every_run.is_empty());
+        let totals: Vec<u64> = f.windows.iter().map(|w| w.total_bytes).collect();
+        assert_eq!(totals, vec![0, 4_000, 4_000, 4_000]);
+        assert_eq!(f.windows[0].count, 0);
     }
 
     #[test]

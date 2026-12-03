@@ -35,7 +35,7 @@ describe('App', () => {
     expect(tabs).toEqual(['Clean', 'Upcoming', 'Settings', 'About'])
     expect(screen.getByRole('tab', { name: 'Upcoming' })).toHaveAttribute('aria-selected', 'true')
     expect(
-      await screen.findByText('No scan yet. Press Scan on the Clean tab, then come back here.'),
+      await screen.findByText('No current scan. Press Scan on the Clean tab, then come back here.'),
     ).toBeVisible()
   })
 

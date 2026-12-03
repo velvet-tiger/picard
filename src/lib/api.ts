@@ -610,6 +610,24 @@ export function lastCleanedText(time: string, now: Date): { day: string; caption
   return { day, caption: `${days} days ago` }
 }
 
+/**
+ * Sets each forecast window's count, size and running total from its items,
+ * leaving out ignored items and those holding one. Mirrors `Forecast::recount`
+ * in src-tauri/src/forecast.rs, for when the ignore list changes after a scan.
+ */
+export function recountForecast(forecast: Forecast): void {
+  let running = 0
+  for (const w of forecast.windows) {
+    const open = w.items.filter((i) => !i.ignored && !i.holds_ignored)
+    w.count = open.length
+    w.bytes = open.reduce((sum, i) => sum + i.bytes, 0)
+    w.bytes_text = formatBytes(w.bytes)
+    running += w.bytes
+    w.total_bytes = running
+    w.total_text = formatBytes(running)
+  }
+}
+
 /** A span of hours as words: "1 hour", "6 hours", "7 days". */
 function hoursText(hours: number): string {
   if (hours >= 24 && hours % 24 === 0) {

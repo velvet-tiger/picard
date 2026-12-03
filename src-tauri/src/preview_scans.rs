@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::commands::{self, VolumePreview};
 use crate::config::Config;
 use crate::env::ToolEnv;
-use crate::forecast;
+use crate::forecast::{self, Forecast};
 use crate::poll;
 use crate::runner::{self, ScanStopped, TaskScan};
 use crate::state::Shared;
@@ -135,12 +135,14 @@ impl Drop for IdleOnDrop<'_> {
     }
 }
 
-/// One volume's scan: what is cleanable now, and the forecast scan with its
-/// clock `forecast::HORIZON` ahead. See `runner::forecast_volume`.
+/// One volume's scan: what is cleanable now, and the forecast from a scan
+/// with its clock `forecast::HORIZON` ahead. The forecast holds no
+/// `Candidate`, so nothing from it can reach a removal. See
+/// `runner::forecast_volume`.
 #[derive(Debug, Default)]
 pub struct VolumeScan {
     pub current: Vec<TaskScan>,
-    pub forecast: Vec<TaskScan>,
+    pub forecast: Forecast,
 }
 
 /// Scans with the config's tasks. See `scan_with`.
@@ -212,16 +214,13 @@ pub fn scan_with(
             continue;
         }
         match scan_volume(volume, &stop, SystemTime::from(started)) {
-            Ok(scan) => {
-                let ahead = forecast::forecast_view(&scan.forecast, SystemTime::from(started));
-                out.push(commands::preview_view(
-                    volume,
-                    *space,
-                    &scan.current,
-                    ahead,
-                    started,
-                ))
-            }
+            Ok(scan) => out.push(commands::preview_view(
+                volume,
+                *space,
+                &scan.current,
+                scan.forecast,
+                started,
+            )),
             Err(e) if e.is::<ScanStopped>() => return Ok(None),
             Err(e) => return Err(format!("{}: {e:#}", volume.name)),
         }
@@ -342,7 +341,9 @@ mod tests {
     fn a_scan_stores_the_forecast_measured_from_its_start() {
         use crate::tasks::{Candidate, Estimate};
         let s = setup();
+        let given = Mutex::new(None);
         let soon = |_: &Volume, _: Stop, now: SystemTime| -> Result<VolumeScan> {
+            *lock(&given) = Some(now);
             let cand = Candidate {
                 path: PathBuf::from("/w/a/node_modules"),
                 bytes: 1_000,
@@ -359,7 +360,7 @@ mod tests {
             };
             Ok(VolumeScan {
                 current: Vec::new(),
-                forecast: vec![scan],
+                forecast: forecast::forecast_view(&[scan], now),
             })
         };
         let found = scan_with(
@@ -375,6 +376,11 @@ mod tests {
         assert_eq!(windows.len(), 4);
         assert_eq!(windows[0].count, 1);
         assert_eq!(windows[3].total_bytes, 1_000);
+        assert_eq!(
+            lock(&given).unwrap(),
+            SystemTime::from(found[0].scanned_at),
+            "the forecast counts from the scan's start"
+        );
         assert_eq!(s.shared.previews(), found);
     }
 
