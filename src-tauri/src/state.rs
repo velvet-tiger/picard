@@ -316,6 +316,7 @@ mod tests {
             total_bytes: 0,
             total_text: String::new(),
             scanned_at: at(minute),
+            forecast: Default::default(),
         }
     }
 

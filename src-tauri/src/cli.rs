@@ -5,6 +5,7 @@
 //! Both accept `--config <path>` to use a config other than the default.
 
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 
@@ -131,7 +132,7 @@ fn scan(config: &Config, env: &ToolEnv) -> i32 {
     let sizes = SizeCache::default();
     let mut code = 0;
     for (volume, space) in mounted_volumes(config) {
-        match runner::preview_volume(config, &volume, &sizes, env, &|| false) {
+        match runner::preview_volume(config, &volume, &sizes, env, &|| false, SystemTime::now()) {
             Ok(scans) => print!("{}", format_scan(&volume.name, space, &scans)),
             Err(e) => {
                 eprintln!("picard: {}: {e:#}", volume.name);

@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod disk;
 mod env;
+mod forecast;
 mod history;
 mod monitor;
 mod poll;

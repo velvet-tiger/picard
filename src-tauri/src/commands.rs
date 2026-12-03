@@ -18,6 +18,7 @@ use tauri_plugin_dialog::DialogExt;
 use crate::about::{self, Link};
 use crate::config::{self, Appearance, Config, Mode};
 use crate::disk::{self, DiskSpace};
+use crate::forecast::Forecast;
 use crate::history::{self, Entry, Totals};
 use crate::poll;
 use crate::preview_scans::{self, Request, ScanPhase, Scope};
@@ -98,6 +99,9 @@ pub struct VolumePreview {
     pub total_text: String,
     /// When the scan of this volume started. A stored scan can be hours old.
     pub scanned_at: DateTime<Utc>,
+    /// What becomes cleanable over the next week if nothing changes. For the
+    /// Upcoming tab.
+    pub forecast: Forecast,
 }
 
 /// Paths the user ticked on one volume.
@@ -571,11 +575,13 @@ fn status_view(
     }
 }
 
-/// The Clean tab's view of one volume's preview scan, which started at `scanned_at`.
+/// The Clean tab's view of one volume's preview scan, which started at
+/// `scanned_at`, with the Upcoming tab's `forecast` for the same volume.
 pub(crate) fn preview_view(
     volume: &Volume,
     space: DiskSpace,
     scans: &[TaskScan],
+    forecast: Forecast,
     scanned_at: DateTime<Utc>,
 ) -> VolumePreview {
     let tasks: Vec<PreviewTask> = scans
@@ -626,6 +632,7 @@ pub(crate) fn preview_view(
         total_bytes,
         total_text: disk::format_bytes(total_bytes),
         scanned_at,
+        forecast,
     }
 }
 
@@ -798,6 +805,7 @@ mod tests {
             total_bytes: 0,
             total_text: String::new(),
             scanned_at: Utc::now(),
+            forecast: Forecast::default(),
         }
     }
 
@@ -844,7 +852,7 @@ mod tests {
             notices: vec![notice.clone()],
         };
         for s in [scan(Ok(vec![])), scan(Err("lsof broke".into()))] {
-            let view = preview_view(&volume(), SPACE, &[s], Utc::now());
+            let view = preview_view(&volume(), SPACE, &[s], Forecast::default(), Utc::now());
             assert_eq!(view.total_bytes, 0);
             assert_eq!(
                 view.tasks[0].notices,
@@ -924,7 +932,7 @@ mod tests {
                 notices: Vec::new(),
             },
         ];
-        let view = preview_view(&volume(), SPACE, &scans, Utc::now());
+        let view = preview_view(&volume(), SPACE, &scans, Forecast::default(), Utc::now());
         assert_eq!(view.total_bytes, 2_500_000_000);
         assert_eq!(view.total_text, "2.5 GB");
         assert_eq!(view.free_text, "20 GB free (2%)");

@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -144,26 +144,33 @@ pub fn preview(tasks: &[Box<dyn CleanupTask>], ctx: &Ctx, ignore: &IgnoreList) -
     tasks
         .iter()
         .take_while(|_| !ctx.stopped())
-        .map(|t| {
-            let result = t.scan(ctx).map_err(|e| format!("{e:#}"));
-            let mut ignored = HashSet::new();
-            let mut holds_ignored = HashSet::new();
-            for c in result.iter().flatten() {
-                match ignore.protects(&c.path) {
-                    Some(Protected::Ignored) => ignored.insert(c.path.clone()),
-                    Some(Protected::HoldsIgnored) => holds_ignored.insert(c.path.clone()),
-                    None => false,
-                };
-            }
-            TaskScan {
-                task: t.id(),
-                result,
-                ignored,
-                holds_ignored,
-                notices: t.notices(ctx),
-            }
+        .map(|t| TaskScan {
+            notices: t.notices(ctx),
+            ..scan_task(t.as_ref(), ctx, ignore)
         })
         .collect()
+}
+
+/// One task's scan with the candidates `ignore` protects marked. Leaves out
+/// notices, which `preview` adds.
+fn scan_task(task: &dyn CleanupTask, ctx: &Ctx, ignore: &IgnoreList) -> TaskScan {
+    let result = task.scan(ctx).map_err(|e| format!("{e:#}"));
+    let mut ignored = HashSet::new();
+    let mut holds_ignored = HashSet::new();
+    for c in result.iter().flatten() {
+        match ignore.protects(&c.path) {
+            Some(Protected::Ignored) => ignored.insert(c.path.clone()),
+            Some(Protected::HoldsIgnored) => holds_ignored.insert(c.path.clone()),
+            None => false,
+        };
+    }
+    TaskScan {
+        task: task.id(),
+        result,
+        ignored,
+        holds_ignored,
+        notices: Vec::new(),
+    }
 }
 
 /// What a run on one volume did.
@@ -359,22 +366,63 @@ pub fn target_free(config: &Config, volume: &Volume, total_bytes: u64) -> u64 {
         .saturating_add(config.recover_margin_bytes)
 }
 
-/// Lists what every enabled task would remove on one volume. Changes nothing.
-/// Fails with `ScanStopped` once `stop` returns true, within about a second.
+/// Lists what every enabled task would remove on one volume, judging age
+/// against `now`. Changes nothing. Fails with `ScanStopped` once `stop`
+/// returns true, within about a second.
 pub fn preview_volume(
     config: &Config,
     volume: &Volume,
     sizes: &SizeCache,
     env: &ToolEnv,
     stop: Stop,
+    now: SystemTime,
 ) -> Result<Vec<TaskScan>> {
     let exclude = tasks::build_exclude(&config.exclude)?;
-    let ctx = Ctx::for_volume(volume, &exclude, SystemTime::now(), sizes)
+    let ctx = Ctx::for_volume(volume, &exclude, now, sizes)
         .with_search_roots(&config.roots)
         .with_activity_ignore(&config.activity_ignore)
         .with_stop(stop);
     let tasks = tasks::from_config(&config.tasks, env, &config.tools);
     let scans = preview(&tasks, &ctx, &IgnoreList::new(&config.ignore));
+    if ctx.stopped() {
+        return Err(ScanStopped.into());
+    }
+    Ok(scans)
+}
+
+/// Lists what every enabled task would propose on one volume at
+/// `now + horizon`, if no file changed in between. Changes nothing. Leaves
+/// out notices, which only describe the present. Fails with `ScanStopped`
+/// once `stop` returns true.
+///
+/// The context built here carries a clock in the future. It must never reach
+/// `run_tasks` or any task's `run`. Each removal checks idleness again against
+/// its own `ctx.now`, so a future clock would remove folders early. So the
+/// context is built and dropped inside this function, and only candidates
+/// leave it. Build fresh tasks too: `GitWorktrees::scan` records state for
+/// `notices`, and a forecast must not disturb the real scan's tasks.
+pub fn forecast_volume(
+    config: &Config,
+    volume: &Volume,
+    sizes: &SizeCache,
+    env: &ToolEnv,
+    stop: Stop,
+    now: SystemTime,
+    horizon: Duration,
+) -> Result<Vec<TaskScan>> {
+    let exclude = tasks::build_exclude(&config.exclude)?;
+    let future = now + horizon;
+    let ctx = Ctx::for_volume(volume, &exclude, future, sizes)
+        .with_search_roots(&config.roots)
+        .with_activity_ignore(&config.activity_ignore)
+        .with_stop(stop);
+    let tasks = tasks::from_config(&config.tasks, env, &config.tools);
+    let ignore = IgnoreList::new(&config.ignore);
+    let scans = tasks
+        .iter()
+        .take_while(|_| !ctx.stopped())
+        .map(|t| scan_task(t.as_ref(), &ctx, &ignore))
+        .collect();
     if ctx.stopped() {
         return Err(ScanStopped.into());
     }
@@ -847,6 +895,72 @@ mod tests {
             done,
             ("Picard cleaned D".to_string(), "Freed 1.0 GB.".to_string())
         );
+    }
+
+    /// A config with one node_modules task over the fixture's root, and the
+    /// volume that root is on.
+    fn node_config(fx: &Fixture) -> (Config, Volume) {
+        use std::os::unix::fs::MetadataExt;
+        let text = format!(
+            "min_free_gb = 1\nroots = [{:?}]\n[[task]]\ntype = \"node_modules\"\nstale_days = 30\n",
+            fx.root.display().to_string()
+        );
+        let config = crate::config::parse(&text, fx.dir.path()).unwrap();
+        let volume = Volume {
+            dev: std::fs::metadata(&fx.root).unwrap().dev(),
+            mount: PathBuf::from("/"),
+            name: "test".into(),
+            roots: vec![fx.root.clone()],
+            uuid: None,
+        };
+        (config, volume)
+    }
+
+    #[test]
+    fn a_forecast_finds_what_goes_stale_within_the_horizon_and_removes_nothing() {
+        let fx = Fixture::new(&[]);
+        fx.file("soon/package.json", 1);
+        fx.file("soon/node_modules/x.js", 1000);
+        fx.age("soon", 28);
+        fx.file("busy/package.json", 1);
+        fx.file("busy/node_modules/x.js", 1000);
+        let (config, volume) = node_config(&fx);
+        let env = ToolEnv::from_dirs(fx.dir.path(), Vec::new());
+        let sizes = SizeCache::default();
+        let now = SystemTime::now();
+        let today = preview_volume(&config, &volume, &sizes, &env, &|| false, now).unwrap();
+        assert!(
+            today[0].result.as_ref().unwrap().is_empty(),
+            "not stale yet"
+        );
+
+        let week = Duration::from_secs(7 * 86_400);
+        let ahead = forecast_volume(&config, &volume, &sizes, &env, &|| false, now, week).unwrap();
+        let found = ahead[0].result.as_ref().unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].path.ends_with("soon/node_modules"));
+        let in_two_days = now + Duration::from_secs(2 * 86_400);
+        crate::tasks::test_support::assert_near(found[0].eligible_at.unwrap(), in_two_days);
+        assert!(ahead[0].notices.is_empty());
+        assert!(fx.root.join("soon/node_modules").exists());
+    }
+
+    #[test]
+    fn a_stopped_forecast_fails_as_stopped() {
+        let fx = fixture();
+        let (config, volume) = node_config(&fx);
+        let env = ToolEnv::from_dirs(fx.dir.path(), Vec::new());
+        let err = forecast_volume(
+            &config,
+            &volume,
+            &SizeCache::default(),
+            &env,
+            &|| true,
+            SystemTime::now(),
+            Duration::from_secs(3_600),
+        )
+        .unwrap_err();
+        assert!(err.is::<ScanStopped>(), "{err:#}");
     }
 
     #[test]

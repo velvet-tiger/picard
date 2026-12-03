@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -17,6 +18,7 @@ use serde::Serialize;
 use crate::commands::{self, VolumePreview};
 use crate::config::Config;
 use crate::env::ToolEnv;
+use crate::forecast;
 use crate::poll;
 use crate::runner::{self, ScanStopped, TaskScan};
 use crate::state::Shared;
@@ -133,6 +135,14 @@ impl Drop for IdleOnDrop<'_> {
     }
 }
 
+/// One volume's scan: what is cleanable now, and the forecast scan with its
+/// clock `forecast::HORIZON` ahead. See `runner::forecast_volume`.
+#[derive(Debug, Default)]
+pub struct VolumeScan {
+    pub current: Vec<TaskScan>,
+    pub forecast: Vec<TaskScan>,
+}
+
 /// Scans with the config's tasks. See `scan_with`.
 pub fn scan(
     shared: &Shared,
@@ -141,14 +151,20 @@ pub fn scan(
     request: Request,
     events: &dyn ScanEvents,
 ) -> Result<Option<Vec<VolumePreview>>, String> {
-    let scan_volume = |volume: &Volume, stop: Stop| {
-        runner::preview_volume(config, volume, &shared.sizes, tools, stop)
+    let scan_volume = |volume: &Volume, stop: Stop, now: SystemTime| -> Result<VolumeScan> {
+        let sizes = &shared.sizes;
+        let current = runner::preview_volume(config, volume, sizes, tools, stop, now)?;
+        let forecast =
+            runner::forecast_volume(config, volume, sizes, tools, stop, now, forecast::HORIZON)?;
+        Ok(VolumeScan { current, forecast })
     };
     scan_with(shared, &config.roots, request, events, &scan_volume)
 }
 
 /// Waits for its turn and for any clean to end, then scans the request's
-/// volumes with `scan_volume`, stores the result and tells `events`. Returns
+/// volumes with `scan_volume`, stores the result and tells `events`.
+/// `scan_volume` gets the scan's start time, which every age and the
+/// forecast windows are measured from. Returns
 /// what it found, or `None` if it was cancelled, in which case nothing is
 /// stored. A failure on any volume fails the whole scan and stores nothing.
 pub fn scan_with(
@@ -156,7 +172,7 @@ pub fn scan_with(
     roots: &[PathBuf],
     request: Request,
     events: &dyn ScanEvents,
-    scan_volume: &dyn Fn(&Volume, Stop) -> Result<Vec<TaskScan>>,
+    scan_volume: &dyn Fn(&Volume, Stop, SystemTime) -> Result<VolumeScan>,
 ) -> Result<Option<Vec<VolumePreview>>, String> {
     let Request {
         scope,
@@ -195,9 +211,16 @@ pub fn scan_with(
         {
             continue;
         }
-        match scan_volume(volume, &stop) {
-            Ok(task_scans) => {
-                out.push(commands::preview_view(volume, *space, &task_scans, started))
+        match scan_volume(volume, &stop, SystemTime::from(started)) {
+            Ok(scan) => {
+                let ahead = forecast::forecast_view(&scan.forecast, SystemTime::from(started));
+                out.push(commands::preview_view(
+                    volume,
+                    *space,
+                    &scan.current,
+                    ahead,
+                    started,
+                ))
             }
             Err(e) if e.is::<ScanStopped>() => return Ok(None),
             Err(e) => return Err(format!("{}: {e:#}", volume.name)),
@@ -283,19 +306,19 @@ mod tests {
         }
     }
 
-    fn until_stopped(_: &Volume, stop: Stop) -> Result<Vec<TaskScan>> {
+    fn until_stopped(_: &Volume, stop: Stop, _: SystemTime) -> Result<VolumeScan> {
         while !stop() {
             std::thread::sleep(Duration::from_millis(5));
         }
         Err(ScanStopped.into())
     }
 
-    fn never(_: &Volume, _: Stop) -> Result<Vec<TaskScan>> {
+    fn never(_: &Volume, _: Stop, _: SystemTime) -> Result<VolumeScan> {
         panic!("a cancelled scan must not start")
     }
 
-    fn empty(_: &Volume, _: Stop) -> Result<Vec<TaskScan>> {
-        Ok(Vec::new())
+    fn empty(_: &Volume, _: Stop, _: SystemTime) -> Result<VolumeScan> {
+        Ok(VolumeScan::default())
     }
 
     #[test]
@@ -311,6 +334,48 @@ mod tests {
         assert_eq!(events.stored.load(Ordering::SeqCst), 1);
         assert_eq!(events.ended.load(Ordering::SeqCst), 1);
         assert_eq!(s.shared.scans.phase(), ScanPhase::Idle);
+    }
+
+    /// The forecast windows count from the time the scan hands to
+    /// `scan_volume`, which is the start time the preview shows.
+    #[test]
+    fn a_scan_stores_the_forecast_measured_from_its_start() {
+        use crate::tasks::{Candidate, Estimate};
+        let s = setup();
+        let soon = |_: &Volume, _: Stop, now: SystemTime| -> Result<VolumeScan> {
+            let cand = Candidate {
+                path: PathBuf::from("/w/a/node_modules"),
+                bytes: 1_000,
+                reason: "untouched for 30 days".into(),
+                estimate: Estimate::Exact,
+                eligible_at: Some(now + Duration::from_secs(1_800)),
+            };
+            let scan = TaskScan {
+                task: "node_modules",
+                result: Ok(vec![cand]),
+                ignored: Default::default(),
+                holds_ignored: Default::default(),
+                notices: Vec::new(),
+            };
+            Ok(VolumeScan {
+                current: Vec::new(),
+                forecast: vec![scan],
+            })
+        };
+        let found = scan_with(
+            &s.shared,
+            &s.roots,
+            every(&s.shared),
+            &Recorder::default(),
+            &soon,
+        )
+        .unwrap()
+        .unwrap();
+        let windows = &found[0].forecast.windows;
+        assert_eq!(windows.len(), 4);
+        assert_eq!(windows[0].count, 1);
+        assert_eq!(windows[3].total_bytes, 1_000);
+        assert_eq!(s.shared.previews(), found);
     }
 
     #[test]
@@ -367,12 +432,12 @@ mod tests {
                 let (shared, roots) = (Arc::clone(&s.shared), s.roots.clone());
                 let (running, most) = (Arc::clone(&running), Arc::clone(&most));
                 std::thread::spawn(move || {
-                    let slow = move |_: &Volume, _: Stop| {
+                    let slow = move |_: &Volume, _: Stop, _: SystemTime| {
                         let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                         most.fetch_max(now, Ordering::SeqCst);
                         std::thread::sleep(Duration::from_millis(50));
                         running.fetch_sub(1, Ordering::SeqCst);
-                        Ok(Vec::new())
+                        Ok(VolumeScan::default())
                     };
                     scan_with(&shared, &roots, every(&shared), &Recorder::default(), &slow)
                 })
@@ -446,7 +511,9 @@ mod tests {
     #[test]
     fn a_failed_volume_fails_the_scan_and_stores_nothing() {
         let s = setup();
-        let broken = |_: &Volume, _: Stop| -> Result<Vec<TaskScan>> { anyhow::bail!("no exclude") };
+        let broken = |_: &Volume, _: Stop, _: SystemTime| -> Result<VolumeScan> {
+            anyhow::bail!("no exclude")
+        };
         let events = Recorder::default();
         let err = scan_with(&s.shared, &s.roots, every(&s.shared), &events, &broken).unwrap_err();
         assert!(err.ends_with("no exclude"), "{err}");
