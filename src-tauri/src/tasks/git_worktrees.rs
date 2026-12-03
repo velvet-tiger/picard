@@ -191,8 +191,8 @@ enum Tree {
 /// What a scan decided about one worktree.
 #[derive(Debug, PartialEq)]
 enum Assessed {
-    /// It can be removed, for this reason.
-    Candidate(String),
+    /// It can be removed, for this reason, from this moment on.
+    Candidate(String, SystemTime),
     /// It stays, and a person should look at it.
     GitignoreLost,
     Kept,
@@ -347,7 +347,7 @@ impl GitWorktrees {
         let standing = self.standing(repo, state, wt)?.with_tree(tree);
         Ok(self
             .reason(&standing, wt, ctx)
-            .map_or(Assessed::Kept, Assessed::Candidate))
+            .map_or(Assessed::Kept, |(why, at)| Assessed::Candidate(why, at)))
     }
 
     /// What is in the worktree, if nothing about the worktree itself rules
@@ -399,9 +399,14 @@ impl GitWorktrees {
         Ok(None)
     }
 
-    /// The candidate reason for a worktree with `standing`, or None while it
-    /// has not been idle long enough.
-    fn reason(&self, standing: &Standing, wt: &WorktreeEntry, ctx: &Ctx) -> Option<String> {
+    /// The candidate reason for a worktree with `standing`, and when it became
+    /// eligible, or None while it has not been idle long enough.
+    fn reason(
+        &self,
+        standing: &Standing,
+        wt: &WorktreeEntry,
+        ctx: &Ctx,
+    ) -> Option<(String, SystemTime)> {
         let newest = match standing {
             Standing::Elsewhere(Wait::PartlyDeleted) => last_change(&wt.path, &ctx.not_activity)?,
             _ => newest_mtime(&wt.path, &ctx.not_activity)?,
@@ -410,13 +415,19 @@ impl GitWorktrees {
         let stale = self.stale_after;
         let wait = match standing {
             Standing::Done(how) if idle >= self.min_idle => {
-                return Some(format!("{how}, idle {}", format_idle(idle)));
+                let why = format!("{how}, idle {}", format_idle(idle));
+                // A config may set `min_idle` above `stale_after`. Then the
+                // arm below already offers it at `stale_after`.
+                return Some((why, newest + self.min_idle.min(stale)));
             }
             Standing::Done(_) => Wait::Pushed,
             Standing::Elsewhere(wait) => *wait,
             Standing::Unsafe => return None,
         };
-        (idle >= stale).then(|| format!("{}{}", wait.prefix(), format_idle(idle)))
+        (idle >= stale).then(|| {
+            let why = format!("{}{}", wait.prefix(), format_idle(idle));
+            (why, newest + stale)
+        })
     }
 
     /// Why `wt` cannot be judged as a worktree of the repo `state` describes,
@@ -1060,7 +1071,7 @@ impl GitWorktrees {
         ctx: &Ctx,
         in_use: &InUse,
         lost: &mut Vec<PathBuf>,
-    ) -> Result<Vec<(PathBuf, String)>> {
+    ) -> Result<Vec<(PathBuf, String, SystemTime)>> {
         let worktrees = self.worktrees(repo)?;
         let state = self.repo_state(repo, &worktrees)?;
         let mut found = Vec::new();
@@ -1069,7 +1080,7 @@ impl GitWorktrees {
                 break;
             }
             match self.assess(repo, &state, wt, ctx, in_use) {
-                Ok(Assessed::Candidate(reason)) => found.push((wt.path.clone(), reason)),
+                Ok(Assessed::Candidate(reason, at)) => found.push((wt.path.clone(), reason, at)),
                 Ok(Assessed::GitignoreLost) => lost.push(wt.path.clone()),
                 Ok(Assessed::Kept) => {}
                 Err(e) => log::warn!("worktree {}: {e:#}", wt.path.display()),
@@ -1281,16 +1292,17 @@ impl CleanupTask for GitWorktrees {
             found.len(),
             repos.len()
         );
-        let paths: Vec<PathBuf> = found.iter().map(|(p, _)| p.clone()).collect();
+        let paths: Vec<PathBuf> = found.iter().map(|(p, _, _)| p.clone()).collect();
         let sizes = ctx.measure_all(&paths);
         Ok(found
             .into_iter()
             .zip(sizes)
-            .map(|((path, reason), bytes)| Candidate {
+            .map(|((path, reason, at), bytes)| Candidate {
                 path,
                 bytes,
                 reason,
                 estimate: Estimate::Exact,
+                eligible_at: Some(at),
             })
             .collect())
     }
@@ -1799,7 +1811,7 @@ fn format_idle(idle: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::notice_actions::check_with_in_use;
-    use super::super::test_support::{Fixture, git_with_hook};
+    use super::super::test_support::{Fixture, assert_near, git_with_hook};
     use super::*;
     use std::process::Command;
 
@@ -1995,6 +2007,10 @@ mod tests {
             "{}",
             found[0].reason
         );
+        assert_near(
+            found[0].eligible_at.unwrap(),
+            SystemTime::now() - days(20) + days(14),
+        );
         let report = t.run(&ctx, &found);
         assert_eq!(report.removed.len(), 1, "{report:?}");
         assert!(!wt.exists());
@@ -2025,6 +2041,47 @@ mod tests {
         let wt = partly_deleted(&fx, &r, "half");
         std::fs::remove_file(wt.join("second")).unwrap();
         assert!(task(14, vec![]).scan(&fx.ctx()).unwrap().is_empty());
+    }
+
+    /// The same deletion moves the moment it becomes eligible: a scan with a
+    /// clock 15 days ahead finds it due 14 days after the deletion.
+    #[test]
+    fn a_deletion_just_now_makes_a_partly_deleted_worktree_eligible_later() {
+        let fx = Fixture::new(&[]);
+        let r = repo(&fx);
+        commit(&r, "second");
+        let wt = partly_deleted(&fx, &r, "half");
+        std::fs::remove_file(wt.join("second")).unwrap();
+        let mut ctx = fx.ctx();
+        ctx.now += days(15);
+        let found = task(14, vec![]).scan(&ctx).unwrap();
+        assert_eq!(names(&found), vec!["half"]);
+        assert_near(found[0].eligible_at.unwrap(), SystemTime::now() + days(14));
+    }
+
+    /// With `min_idle` above `stale_after`, a done worktree is offered at
+    /// `stale_after`, so that is when it becomes eligible.
+    #[test]
+    fn a_done_worktree_with_min_idle_above_stale_after_is_eligible_at_stale_after() {
+        let fx = Fixture::new(&[]);
+        let r = repo(&fx);
+        let wt = worktree(&r, "done");
+        git(&r, &["branch", "other", "done"]);
+        age(&fx, &wt, 2);
+        let used = InUse::from_cwds(vec![]);
+        let hour = Duration::from_secs(3_600);
+        let t = GitWorktrees::new(
+            GitCmd::default(),
+            hour,
+            days(1),
+            Arc::new(move || Ok(used.clone())),
+        );
+        let found = t.scan(&fx.ctx()).unwrap();
+        assert_eq!(names(&found), vec!["done"]);
+        assert_near(
+            found[0].eligible_at.unwrap(),
+            SystemTime::now() - days(2) + hour,
+        );
     }
 
     /// With no file left there is no file mtime. It must still be found.
@@ -2901,6 +2958,26 @@ mod tests {
         let found = task(14, vec![]).scan(&fx.ctx()).unwrap();
         assert_eq!(names(&found), vec!["pushed"]);
         assert_eq!(found[0].reason, "idle 20 days");
+        assert_near(
+            found[0].eligible_at.unwrap(),
+            SystemTime::now() - days(20) + days(14),
+        );
+    }
+
+    #[test]
+    fn a_done_worktree_is_eligible_once_idle_for_min_idle() {
+        let fx = Fixture::new(&[]);
+        let r = repo(&fx);
+        let wt = worktree(&r, "done");
+        git(&r, &["branch", "other", "done"]);
+        age(&fx, &wt, 1);
+        let found = task(14, vec![]).scan(&fx.ctx()).unwrap();
+        assert_eq!(names(&found), vec!["done"]);
+        let min_idle = Duration::from_secs(30 * 60);
+        assert_near(
+            found[0].eligible_at.unwrap(),
+            SystemTime::now() - days(1) + min_idle,
+        );
     }
 
     #[test]
@@ -3552,6 +3629,7 @@ mod tests {
             bytes: 0,
             reason: "on main, idle 24 h".to_string(),
             estimate: Estimate::Exact,
+            eligible_at: None,
         };
         let report = t.run(&ctx, &[offered]);
         assert!(report.removed.is_empty(), "{report:?}");

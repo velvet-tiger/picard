@@ -4,12 +4,14 @@
   // active one. When the window is
   // already open, the menu bar sends a `show-tab` event instead.
   import Preview from './lib/Preview.svelte'
+  import Upcoming from './lib/Upcoming.svelte'
   import SettingsView from './lib/Settings.svelte'
   import About from './lib/About.svelte'
   import { applyAppearance, closeWindow, getAppearance, onShowTab } from './lib/api'
 
   const TABS = [
     { id: 'clean', label: 'Clean' },
+    { id: 'upcoming', label: 'Upcoming' },
     { id: 'settings', label: 'Settings' },
     { id: 'about', label: 'About' },
   ] as const
@@ -24,6 +26,7 @@
   // switching tabs keeps its state, such as the Clean scan results.
   let opened = $state<Record<TabId, boolean>>({
     clean: firstTab === 'clean',
+    upcoming: firstTab === 'upcoming',
     settings: firstTab === 'settings',
     about: firstTab === 'about',
   })
@@ -90,6 +93,16 @@
     {#if opened.clean}
       <div role="tabpanel" id="panel-clean" aria-labelledby="tab-clean" hidden={active !== 'clean'}>
         <Preview />
+      </div>
+    {/if}
+    {#if opened.upcoming}
+      <div
+        role="tabpanel"
+        id="panel-upcoming"
+        aria-labelledby="tab-upcoming"
+        hidden={active !== 'upcoming'}
+      >
+        <Upcoming />
       </div>
     {/if}
     {#if opened.settings}

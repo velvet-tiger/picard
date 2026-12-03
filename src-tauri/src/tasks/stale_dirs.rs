@@ -47,6 +47,24 @@ pub struct StaleDirs {
 }
 
 impl StaleDirs {
+    /// The reason and the moment `project` went idle for `age`, or `None`
+    /// while it has not. A newest file in the future counts as not idle.
+    fn stale_since(
+        &self,
+        project: &Path,
+        ctx: &Ctx,
+        age: Age,
+    ) -> Option<(String, Option<SystemTime>)> {
+        let newest = newest_mtime_skipping(project, self.dir_names, &ctx.not_activity)?;
+        let idle = ctx.now.duration_since(newest).ok()?;
+        (idle >= age.duration()).then(|| {
+            (
+                format!("untouched for {}", Age::describe(idle, age.unit)),
+                Some(newest + age.duration()),
+            )
+        })
+    }
+
     pub fn with_cache_prune(mut self, prune: CachePrune) -> Self {
         self.cache_prune = Some(prune);
         self
@@ -145,27 +163,26 @@ impl CleanupTask for StaleDirs {
                 log::debug!("{}: skipping {}: no {inner}", self.id, target.display());
                 continue;
             }
-            let reason = match self.stale_after {
-                None => "cleans all (mode = \"all\")".to_string(),
-                Some(age) => match idle_for(&project, ctx, self.dir_names) {
-                    Some(idle) if idle >= age.duration() => {
-                        format!("untouched for {}", Age::describe(idle, age.unit))
-                    }
-                    _ => continue,
+            let (reason, eligible_at) = match self.stale_after {
+                None => ("cleans all (mode = \"all\")".to_string(), None),
+                Some(age) => match self.stale_since(&project, ctx, age) {
+                    Some(found) => found,
+                    None => continue,
                 },
             };
-            found.push((target, reason));
+            found.push((target, reason, eligible_at));
         }
-        let paths: Vec<PathBuf> = found.iter().map(|(p, _)| p.clone()).collect();
+        let paths: Vec<PathBuf> = found.iter().map(|(p, _, _)| p.clone()).collect();
         let sizes = ctx.measure_all(&paths);
         Ok(found
             .into_iter()
             .zip(sizes)
-            .map(|((path, reason), bytes)| Candidate {
+            .map(|((path, reason, eligible_at), bytes)| Candidate {
                 path,
                 bytes,
                 reason,
                 estimate: Estimate::Exact,
+                eligible_at,
             })
             .collect())
     }
@@ -389,7 +406,7 @@ fn checkouts_within(dir: &Path, depth: usize) -> Vec<NestedCheckout> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::Fixture;
+    use super::super::test_support::{Fixture, assert_near};
     use super::*;
     use std::os::unix::fs::symlink;
 
@@ -428,6 +445,23 @@ mod tests {
         assert_eq!(names(&found, &fx.root), vec!["old/node_modules"]);
         assert!(found[0].bytes >= 50_000, "{}", found[0].bytes);
         assert_eq!(found[0].reason, "untouched for 40 days");
+    }
+
+    #[test]
+    fn a_stale_folder_is_eligible_from_its_newest_file_plus_the_wait() {
+        let fx = Fixture::new(&[]);
+        node_project(&fx, "old", 10, 40);
+        let found = node_modules(Age::days(30)).scan(&fx.ctx()).unwrap();
+        let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        assert_near(found[0].eligible_at.unwrap(), ten_days_ago);
+    }
+
+    #[test]
+    fn cargo_all_mode_is_due_on_every_run() {
+        let fx = Fixture::new(&[]);
+        cargo_project(&fx, "today", 0);
+        let found = cargo_clean(None, None).scan(&fx.ctx()).unwrap();
+        assert_eq!(found[0].eligible_at, None);
     }
 
     #[test]

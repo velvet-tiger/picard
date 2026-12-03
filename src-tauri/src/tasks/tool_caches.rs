@@ -39,6 +39,7 @@ impl CleanupTask for ToolCaches {
                 bytes: 0,
                 reason: format!("runs {}", step.command_text()),
                 estimate: Estimate::UpTo(size),
+                eligible_at: None,
             })
             .collect())
     }

@@ -264,6 +264,7 @@ impl PreviewStore {
                 volume.total_bytes = volume.total_bytes.saturating_sub(uncounted);
                 volume.total_text = format_bytes(volume.total_bytes);
             }
+            volume.forecast.forget(gone);
         }
     }
 
@@ -316,6 +317,7 @@ mod tests {
             total_bytes: 0,
             total_text: String::new(),
             scanned_at: at(minute),
+            forecast: Default::default(),
         }
     }
 
@@ -371,6 +373,44 @@ mod tests {
         assert_eq!(task.notices, vec![notice("/w/stuck-two")]);
         assert_eq!(kept.total_bytes, 200);
         assert!(s.cleaned.is_empty(), "this is not a clean");
+    }
+
+    #[test]
+    fn forgetting_a_path_drops_it_from_the_forecast_and_counts_again() {
+        use crate::runner::TaskScan;
+        use crate::tasks::{Candidate, Estimate};
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::now();
+        let cand = |path: &str, bytes, eligible_at| Candidate {
+            path: path.into(),
+            bytes,
+            reason: String::new(),
+            estimate: Estimate::Exact,
+            eligible_at,
+        };
+        let soon = Some(now + Duration::from_secs(600));
+        let scan = TaskScan {
+            task: "git_worktrees",
+            result: Ok(vec![
+                cand("/w/stuck/node_modules", 100, soon),
+                cand("/w/stuck-two/node_modules", 200, soon),
+                cand("/w/stuck/cache", 0, None),
+            ]),
+            ignored: Default::default(),
+            holds_ignored: Default::default(),
+            notices: Vec::new(),
+        };
+        let mut volume = preview("/", 1);
+        volume.forecast = crate::forecast::forecast_view(&[scan], now);
+        let mut s = store(vec![volume]);
+        s.forget_path(Path::new("/w/stuck"));
+        let forecast = &s.list[0].forecast;
+        let first = &forecast.windows[0];
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].path, "/w/stuck-two/node_modules");
+        assert_eq!((first.count, first.bytes), (1, 200));
+        assert_eq!(forecast.windows[3].total_bytes, 200);
+        assert!(forecast.every_run.is_empty());
     }
 
     #[test]

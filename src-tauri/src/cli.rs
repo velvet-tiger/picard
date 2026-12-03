@@ -5,6 +5,7 @@
 //! Both accept `--config <path>` to use a config other than the default.
 
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 
@@ -131,7 +132,7 @@ fn scan(config: &Config, env: &ToolEnv) -> i32 {
     let sizes = SizeCache::default();
     let mut code = 0;
     for (volume, space) in mounted_volumes(config) {
-        match runner::preview_volume(config, &volume, &sizes, env, &|| false) {
+        match runner::preview_volume(config, &volume, &sizes, env, &|| false, SystemTime::now()) {
             Ok(scans) => print!("{}", format_scan(&volume.name, space, &scans)),
             Err(e) => {
                 eprintln!("picard: {}: {e:#}", volume.name);
@@ -326,6 +327,7 @@ mod tests {
                 bytes: 1,
                 reason: "old".into(),
                 estimate: Estimate::Exact,
+                eligible_at: None,
             }]),
             ignored: Default::default(),
             holds_ignored: Default::default(),
@@ -416,12 +418,14 @@ mod tests {
                         bytes: 2_000_000_000,
                         reason: "untouched for 40 days".into(),
                         estimate: Estimate::Exact,
+                        eligible_at: None,
                     },
                     Candidate {
                         path: PathBuf::from("/w/b/node_modules"),
                         bytes: 7_000_000_000,
                         reason: "untouched for 50 days".into(),
                         estimate: Estimate::Exact,
+                        eligible_at: None,
                     },
                 ]),
                 ignored: [PathBuf::from("/w/b/node_modules")].into_iter().collect(),
@@ -435,6 +439,7 @@ mod tests {
                     bytes: 0,
                     reason: "will run".into(),
                     estimate: Estimate::Unknown,
+                    eligible_at: None,
                 }]),
                 ignored: Default::default(),
                 holds_ignored: Default::default(),

@@ -82,6 +82,7 @@ impl CleanupTask for CommandTask {
             bytes: 0,
             reason: "will run; space freed is known only after it runs".to_string(),
             estimate: Estimate::Unknown,
+            eligible_at: None,
         }])
     }
 

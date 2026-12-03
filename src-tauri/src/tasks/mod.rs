@@ -45,6 +45,11 @@ pub struct Candidate {
     pub bytes: u64,
     pub reason: String,
     pub estimate: Estimate,
+    /// When the candidate became, or becomes, eligible: the project's newest
+    /// file time plus the wait that applied to it. `None` means no age is
+    /// involved, so it is due on every run. The Upcoming tab reads this from
+    /// a scan with a later clock to tell when each folder becomes cleanable.
+    pub eligible_at: Option<SystemTime>,
 }
 
 /// How far `Candidate::bytes` can be trusted, which decides how its size reads.
@@ -668,6 +673,19 @@ pub(crate) mod test_support {
         git::GitCmd::new(path, std::env::var("PATH").unwrap())
     }
 
+    /// Fails unless `actual` is within a few seconds of `expected`. File times
+    /// are set a moment before the scan reads the clock, and some file
+    /// systems round them.
+    pub fn assert_near(actual: SystemTime, expected: SystemTime) {
+        let gap = actual
+            .duration_since(expected)
+            .unwrap_or_else(|e| e.duration());
+        assert!(
+            gap < Duration::from_secs(5),
+            "{actual:?} is {gap:?} away from {expected:?}"
+        );
+    }
+
     /// A temporary root plus everything needed to build a `Ctx` over it.
     pub struct Fixture {
         pub dir: tempfile::TempDir,
@@ -836,6 +854,7 @@ mod tests {
             bytes: 1,
             reason: String::new(),
             estimate: Estimate::Exact,
+            eligible_at: None,
         };
         let report = remove_dirs(&ctx, &[cand]);
         assert!(report.removed.is_empty());
@@ -874,12 +893,14 @@ mod tests {
                 bytes: 5,
                 reason: String::new(),
                 estimate: Estimate::Exact,
+                eligible_at: None,
             },
             Candidate {
                 path: fx.root.join("link"),
                 bytes: 5,
                 reason: String::new(),
                 estimate: Estimate::Exact,
+                eligible_at: None,
             },
         ];
         let report = remove_dirs(&ctx, &cands);
@@ -906,6 +927,7 @@ mod tests {
                 bytes: 1,
                 reason: String::new(),
                 estimate: Estimate::Exact,
+                eligible_at: None,
             }],
         );
         assert!(report.halted.is_some());

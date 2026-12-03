@@ -124,6 +124,14 @@ Picard normally acts only when a drive drops below its threshold. Set `daily_sca
 
 If your Mac is asleep or Picard is closed at that time, the scan runs at the next check that day. That can be up to `poll_minutes` after the Mac wakes. It never runs twice in one day. If you turn the daily scan on, or change its time, after that time has passed today, the first scan runs tomorrow. Picard records the date of the last scan, and the time it was set for, in `daily-scan.txt` next to the config. That is how it notices a change you make to `config.toml` while it is closed.
 
+### Upcoming
+
+The **Upcoming** tab shows what becomes cleanable over the next week if nothing changes. It uses the last scan from the **Clean…** tab, so press **Scan** there first. Each scan also runs a second pass with the clock moved a week ahead, and finds each folder's moment from its newest file and its wait.
+
+Each drive has four rows: within 1 hour, 1 to 6 hours, 6 to 24 hours and 1 to 7 days. Each row shows how many items become cleanable in it, their size, and the running total from the scan. Open a row to see its folders and when each one becomes cleanable. Ignored folders are listed but never counted. Tool caches, custom commands and Cargo `mode = "all"` have no age rule, so they are listed apart as part of every clean.
+
+The forecast assumes you touch none of these projects. Work on one and it moves later. A folder becoming cleanable does not mean Picard removes it then. Picard only cleans when a drive is low, on the daily scan, or when you press **Clean selected**.
+
 ## The menu bar icon
 
 | Icon | Meaning |
