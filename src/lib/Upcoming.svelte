@@ -22,6 +22,9 @@
   let volumes = $state<VolumePreview[]>([])
   let loaded = $state(false)
   let error = $state<string | null>(null)
+  // Kept apart from `error`, so a later successful check clears only its own
+  // failure and never hides a failed load.
+  let protectionError = $state<string | null>(null)
   // Whether each window's list is shown, keyed by "mount\u0000hours".
   let open = $state<Record<string, boolean>>({})
   // Counts loads, so a slow reply cannot overwrite a newer one.
@@ -52,26 +55,35 @@
 
   /**
    * Asks the backend how the ignore list protects every listed item, as the
-   * Clean tab does, and counts the windows again. Cheap: no scan runs.
+   * Clean tab does, and counts the windows again. Cheap: no scan runs. A
+   * failure shows in `protectionError` until the next check succeeds.
    */
   async function refreshProtection() {
     const items = volumes.flatMap((v) => [
       ...v.forecast.windows.flatMap((w) => w.items),
       ...v.forecast.every_run,
     ])
-    if (items.length === 0) return
     const call = ++refreshCalls
-    const found = await getProtection(items.map((i) => i.path))
-    // Only the newest reply read the config after every change before it.
-    if (call !== refreshCalls) return
-    if (found.length !== items.length) {
-      throw new Error(`get_protection returned ${found.length} answers for ${items.length} items`)
+    if (items.length === 0) {
+      protectionError = null
+      return
     }
-    items.forEach((item, n) => {
-      item.ignored = found[n] === 'ignored'
-      item.holds_ignored = found[n] === 'holds_ignored'
-    })
-    for (const v of volumes) recountForecast(v.forecast)
+    try {
+      const found = await getProtection(items.map((i) => i.path))
+      // Only the newest reply read the config after every change before it.
+      if (call !== refreshCalls) return
+      if (found.length !== items.length) {
+        throw new Error(`get_protection returned ${found.length} answers for ${items.length} items`)
+      }
+      items.forEach((item, n) => {
+        item.ignored = found[n] === 'ignored'
+        item.holds_ignored = found[n] === 'holds_ignored'
+      })
+      for (const v of volumes) recountForecast(v.forecast)
+      protectionError = null
+    } catch (e) {
+      if (call === refreshCalls) protectionError = errorText(e)
+    }
   }
 
   /** "14:02" for a scan today, "21 Oct, 14:02" for an older one. */
@@ -105,7 +117,7 @@
   // An Ignore or Unignore on the Clean or Settings tab changes what counts.
   $effect(() =>
     onIgnoreChanged(() => {
-      refreshProtection().catch((e) => (error = errorText(e)))
+      void refreshProtection()
     }),
   )
 
@@ -123,6 +135,9 @@
 
   {#if error}
     <p class="error alert">{error}</p>
+  {/if}
+  {#if protectionError}
+    <p class="error alert">{protectionError}</p>
   {/if}
 
   {#if loaded && volumes.length === 0 && !error}

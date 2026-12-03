@@ -188,6 +188,26 @@ describe('Upcoming', () => {
     expect(row('1 to 7 days')).toEqual(['1', '1.0 GB', '1.0 GB'])
   })
 
+  it('clears a failed ignore check once a later one succeeds', async () => {
+    let broken = false
+    backend({
+      get_protection: (args) => {
+        if (broken) throw 'config is unreadable'
+        return protection()(args)
+      },
+    })
+    render(Upcoming)
+    await screen.findByText('Macintosh HD')
+
+    broken = true
+    notifyIgnoreChanged({ path: SOON, ignored: true, source: 'clean' })
+    expect(await screen.findByText('config is unreadable')).toBeInTheDocument()
+
+    broken = false
+    notifyIgnoreChanged({ path: SOON, ignored: false, source: 'clean' })
+    await waitFor(() => expect(screen.queryByText('config is unreadable')).not.toBeInTheDocument())
+  })
+
   it('checks a stored scan against the ignore list when it loads', async () => {
     backend({ get_protection: protection([LATER]) })
     render(Upcoming)

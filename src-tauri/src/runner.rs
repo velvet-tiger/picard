@@ -402,8 +402,9 @@ pub fn preview_volume(
 /// one, could remove folders early. So the context and its candidates live
 /// and die inside this function. Only the `Forecast` view leaves it, which
 /// holds no `Candidate` and so cannot be passed to a removal. `now` is the
-/// real scan time that the windows count from. Build fresh tasks too: `GitWorktrees::scan` records state for
-/// `notices`, and a forecast must not disturb the real scan's tasks.
+/// real scan time that the windows count from. Build fresh tasks too:
+/// `GitWorktrees::scan` records state for `notices`, and a forecast must not
+/// disturb the real scan's tasks.
 pub fn forecast_volume(
     config: &Config,
     volume: &Volume,
