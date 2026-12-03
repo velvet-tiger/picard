@@ -285,10 +285,15 @@ impl CleanupTask for BuildOutput {
                 continue;
             }
             // Staleness before vouching: most projects in use stop here.
-            let idle = match self.idle_in_checkout(&project, ctx, &names, &mut cache) {
-                Ok(Some(idle)) if idle >= self.stale_after.duration() => {
-                    Age::describe(idle, self.stale_after.unit)
-                }
+            let stale = self.stale_after.duration();
+            let (idle, eligible_at) = match self.idle_in_checkout(&project, ctx, &names, &mut cache)
+            {
+                // `ctx.now - idle` is the newest file time, so this is when
+                // the wait ran out.
+                Ok(Some(idle)) if idle >= stale => (
+                    Age::describe(idle, self.stale_after.unit),
+                    ctx.now - idle + stale,
+                ),
                 Ok(_) => continue,
                 Err(why) => {
                     log::debug!("build_output: keeping {}: {why}", target.display());
@@ -299,23 +304,24 @@ impl CleanupTask for BuildOutput {
                 continue;
             };
             match self.judge(&project, name, ctx.stop) {
-                Ok(voucher) => found.push((target, voucher.reason(&idle))),
+                Ok(voucher) => found.push((target, voucher.reason(&idle), eligible_at)),
                 Err(why) => log::debug!("build_output: keeping {}: {why}", target.display()),
             }
         }
         // Per-folder reasons are at debug level. With many projects they
         // would otherwise flood the log on every scan.
         log::info!("build_output: {} candidate(s)", found.len());
-        let paths: Vec<PathBuf> = found.iter().map(|(p, _)| p.clone()).collect();
+        let paths: Vec<PathBuf> = found.iter().map(|(p, _, _)| p.clone()).collect();
         let sizes = ctx.measure_all(&paths);
         Ok(found
             .into_iter()
             .zip(sizes)
-            .map(|((path, reason), bytes)| Candidate {
+            .map(|((path, reason, eligible_at), bytes)| Candidate {
                 path,
                 bytes,
                 reason,
                 estimate: Estimate::Exact,
+                eligible_at: Some(eligible_at),
             })
             .collect())
     }
@@ -359,9 +365,10 @@ impl CleanupTask for BuildOutput {
 #[cfg(test)]
 mod tests {
     use super::super::NEVER_STOP;
-    use super::super::test_support::{Fixture, git_with_hook};
+    use super::super::test_support::{Fixture, assert_near, git_with_hook};
     use super::*;
     use std::process::Command;
+    use std::time::SystemTime;
 
     fn git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
@@ -438,6 +445,8 @@ mod tests {
         let dist = found.iter().find(|c| c.path.ends_with("dist")).unwrap();
         assert!(dist.bytes >= 20_000, "{}", dist.bytes);
         assert_eq!(dist.reason, "ignored by git, untouched for 60 days");
+        let thirty_days_ago = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        assert_near(dist.eligible_at.unwrap(), thirty_days_ago);
     }
 
     #[test]
