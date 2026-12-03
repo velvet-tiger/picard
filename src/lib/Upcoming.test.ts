@@ -1,0 +1,185 @@
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte'
+// The Tauri mock does not deliver `emitTo('main', …)` to a window's listener,
+// so these tests send the global event. The Rust side targets the window.
+import { emit } from '@tauri-apps/api/event'
+import { mockWindows } from '@tauri-apps/api/mocks'
+import { afterEach, describe, expect, it } from 'vitest'
+import Upcoming from './Upcoming.svelte'
+import type { ForecastItem, ForecastWindow, VolumePreview } from './api'
+import { fakeBackend, type Handler } from './fake-backend'
+
+const SOON = '/Users/a/w/shop/web/node_modules'
+const LATER = '/Users/a/w/api/core/target'
+const KEPT = '/Users/a/w/blog/site/node_modules'
+
+const item = (path: string, bytes: number, extra: Partial<ForecastItem> = {}): ForecastItem => ({
+  task: 'node_modules',
+  path,
+  bytes,
+  size_text: `${bytes / 1e9} GB`,
+  reason: 'untouched for 30 days',
+  eligible_at: '2026-10-22T09:30:00Z',
+  ignored: false,
+  holds_ignored: false,
+  ...extra,
+})
+
+const window = (hours: number, items: ForecastItem[], texts: Partial<ForecastWindow>): ForecastWindow => ({
+  hours,
+  items,
+  count: 0,
+  bytes: 0,
+  bytes_text: '0 B',
+  total_bytes: 0,
+  total_text: '0 B',
+  ...texts,
+})
+
+/**
+ * One volume. SOON and the ignored KEPT fall in the first hour, LATER in the
+ * last window, and the uv cache is due on every clean.
+ */
+function volumes(): VolumePreview[] {
+  return [
+    {
+      name: 'Macintosh HD',
+      mount: '/',
+      free_text: '12 GB free',
+      total_bytes: 0,
+      total_text: '',
+      scanned_at: '2026-10-22T09:00:00Z',
+      tasks: [],
+      forecast: {
+        windows: [
+          window(1, [item(SOON, 2e9), item(KEPT, 5e9, { ignored: true })], {
+            count: 1,
+            bytes: 2e9,
+            bytes_text: '2.0 GB',
+            total_bytes: 2e9,
+            total_text: '2.0 GB',
+          }),
+          window(6, [], { total_bytes: 2e9, total_text: '2.0 GB' }),
+          window(24, [], { total_bytes: 2e9, total_text: '2.0 GB' }),
+          window(
+            168,
+            [item(LATER, 1e9, { task: 'cargo_clean', eligible_at: '2026-10-25T09:00:00Z' })],
+            { count: 1, bytes: 1e9, bytes_text: '1.0 GB', total_bytes: 3e9, total_text: '3.0 GB' },
+          ),
+        ],
+        every_run: [
+          item('uv cache', 0, { task: 'tool_caches', eligible_at: null, size_text: 'up to 2.6 GB' }),
+        ],
+        errors: [{ task: 'git_worktrees', error: 'lsof broke' }],
+      },
+    },
+  ]
+}
+
+function backend(handlers: Record<string, Handler> = {}) {
+  mockWindows('main')
+  return fakeBackend({
+    get_last_preview: () => volumes(),
+    ...handlers,
+  })
+}
+
+const settle = () => new Promise((r) => setTimeout(r, 0))
+
+/** The cells of the row named `label`, with whitespace collapsed. */
+function row(label: string): string[] {
+  const header = screen.getByRole('rowheader', { name: label })
+  return within(header.parentElement!)
+    .getAllByRole('cell')
+    .map((c) => c.textContent!.replace(/\s+/g, ' ').trim())
+}
+
+describe('Upcoming', () => {
+  afterEach(async () => {
+    cleanup()
+    await settle()
+  })
+
+  it('points to the Clean tab when no scan has run', async () => {
+    const { sent } = backend({ get_last_preview: () => [] })
+    render(Upcoming)
+    expect(
+      await screen.findByText('No scan yet. Press Scan on the Clean tab, then come back here.'),
+    ).toBeInTheDocument()
+    expect(sent('get_last_preview')).toHaveLength(1)
+  })
+
+  it('shows four windows per drive with new items, new size and running total', async () => {
+    backend()
+    render(Upcoming)
+    await screen.findByText('Macintosh HD')
+    expect(row('Within 1 hour')).toEqual(['1', '2.0 GB', '2.0 GB'])
+    expect(row('1 to 6 hours')).toEqual(['0', '–', '2.0 GB'])
+    expect(row('6 to 24 hours')).toEqual(['0', '–', '2.0 GB'])
+    expect(row('1 to 7 days')).toEqual(['1', '1.0 GB', '3.0 GB'])
+  })
+
+  it('says the forecast assumes nothing changes and that it does not clean', async () => {
+    backend()
+    render(Upcoming)
+    const note = await screen.findByText(/if nothing changes/)
+    expect(note).toHaveTextContent(
+      'only cleans when a drive is low, on the daily scan, or when you press Clean',
+    )
+    expect(document.body).not.toHaveTextContent(/will be cleaned/i)
+  })
+
+  it('opens a window to list its items, with ignored ones marked', async () => {
+    backend()
+    render(Upcoming)
+    await screen.findByText('Macintosh HD')
+    const toggle = screen.getByRole('button', { name: 'Within 1 hour list' })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByText('shop/web')).not.toBeVisible()
+
+    await fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByText('shop/web')).toBeVisible()
+    const list = document.getElementById('upcoming-0-0')!
+    expect(within(list).getByText(/^from /)).toBeInTheDocument()
+    expect(screen.getByText('ignored, never cleaned')).toBeInTheDocument()
+  })
+
+  it('cannot open a window with nothing in it', async () => {
+    backend()
+    render(Upcoming)
+    await screen.findByText('Macintosh HD')
+    expect(screen.getByRole('button', { name: '1 to 6 hours list' })).toBeDisabled()
+  })
+
+  it('lists items due on every clean apart, and reports a failed forecast', async () => {
+    backend()
+    render(Upcoming)
+    const section = await screen.findByRole('region', { name: 'Included in every clean' })
+    expect(within(section).getByText('uv cache')).toBeInTheDocument()
+    expect(within(section).getByText('up to 2.6 GB')).toBeInTheDocument()
+    expect(screen.getByText('Could not forecast Git worktrees: lsof broke')).toBeInTheDocument()
+  })
+
+  it('reloads when the stored scan changes', async () => {
+    let stored: VolumePreview[] = []
+    const { sent } = backend({ get_last_preview: () => stored })
+    render(Upcoming)
+    await screen.findByText(/No scan yet/)
+    stored = volumes()
+    await emit('preview-changed')
+    expect(await screen.findByText('Macintosh HD')).toBeInTheDocument()
+    expect(sent('get_last_preview')).toHaveLength(2)
+    expect(screen.queryByText(/No scan yet/)).not.toBeInTheDocument()
+  })
+
+  it('shows an error when the stored scan cannot be read', async () => {
+    backend({
+      get_last_preview: () => {
+        throw 'store is busy'
+      },
+    })
+    render(Upcoming)
+    expect(await screen.findByText('store is busy')).toBeInTheDocument()
+    expect(screen.queryByText(/No scan yet/)).not.toBeInTheDocument()
+  })
+})

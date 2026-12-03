@@ -44,6 +44,7 @@ function volumes(): VolumePreview[] {
       total_bytes: 0,
       total_text: '',
       scanned_at: '2026-10-22T09:00:00Z',
+      forecast: { windows: [], every_run: [], errors: [] },
       tasks: [
         {
           task: 'node_modules',

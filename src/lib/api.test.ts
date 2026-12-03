@@ -4,7 +4,9 @@ import {
   ageMinutes,
   applyAppearance,
   BUILT_IN_TASKS,
+  cleanableFromText,
   errorText,
+  forecastWindowLabel,
   lastCleanedText,
   formatBytes,
   getAppearance,
@@ -364,5 +366,32 @@ describe('ages', () => {
     expect(joinAge('6', 'h')).toBe('6h')
     expect(joinAge(' 14 ', 'd')).toBe('14d')
     expect(joinAge('', 'm')).toBe('m')
+  })
+})
+
+describe('forecastWindowLabel', () => {
+  it('names each Upcoming window from where it starts and ends', () => {
+    expect(forecastWindowLabel(0, 1)).toBe('Within 1 hour')
+    expect(forecastWindowLabel(1, 6)).toBe('1 to 6 hours')
+    expect(forecastWindowLabel(6, 24)).toBe('6 to 24 hours')
+    expect(forecastWindowLabel(24, 168)).toBe('1 to 7 days')
+  })
+})
+
+describe('cleanableFromText', () => {
+  const now = new Date(2026, 10, 29, 15, 0)
+  const clock = (d: Date) => d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+
+  it('says today or tomorrow by the local calendar', () => {
+    const later = new Date(2026, 10, 29, 23, 10)
+    expect(cleanableFromText(later.toISOString(), now)).toBe(`today, ${clock(later)}`)
+    const early = new Date(2026, 10, 30, 0, 30)
+    expect(cleanableFromText(early.toISOString(), now)).toBe(`tomorrow, ${clock(early)}`)
+  })
+
+  it('names the day for anything further off', () => {
+    const when = new Date(2026, 11, 3, 9, 0)
+    const day = when.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
+    expect(cleanableFromText(when.toISOString(), now)).toBe(`${day}, ${clock(when)}`)
   })
 })

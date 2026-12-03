@@ -140,6 +140,47 @@ export interface VolumePreview {
   total_text: string
   /** RFC 3339 time the scan of this volume started. A stored scan can be hours old. */
   scanned_at: string
+  /** What becomes cleanable over the next week if nothing changes. For the Upcoming tab. */
+  forecast: Forecast
+}
+
+/** One item in a forecast. Mirrors `ForecastItem` in src-tauri/src/forecast.rs. */
+export interface ForecastItem {
+  task: TaskType
+  path: string
+  bytes: number
+  size_text: string
+  /** Worded as at the end of the forecast, so the Upcoming tab shows `eligible_at` instead. */
+  reason: string
+  /** RFC 3339 time it becomes cleanable; null for items due on every run. */
+  eligible_at: string | null
+  ignored: boolean
+  holds_ignored: boolean
+}
+
+/**
+ * The items that become cleanable after the previous window ends, up to
+ * `hours` after the scan. Ignored items are listed but left out of the counts.
+ */
+export interface ForecastWindow {
+  hours: number
+  items: ForecastItem[]
+  count: number
+  bytes: number
+  bytes_text: string
+  /** From the scan to the end of this window. */
+  total_bytes: number
+  total_text: string
+}
+
+/** One volume's forecast. Mirrors `Forecast` in src-tauri/src/forecast.rs. */
+export interface Forecast {
+  /** Ends at 1, 6, 24 and 168 hours after the scan, in order. */
+  windows: ForecastWindow[]
+  /** Items with no age rule, such as tool caches. Every clean includes them. */
+  every_run: ForecastItem[]
+  /** Tasks whose forecast scan failed. */
+  errors: { task: TaskType; error: string }[]
 }
 
 export interface Selection {
@@ -567,6 +608,43 @@ export function lastCleanedText(time: string, now: Date): { day: string; caption
   if (days <= 0) return { day, caption: `Today, ${clock}` }
   if (days === 1) return { day, caption: `Yesterday, ${clock}` }
   return { day, caption: `${days} days ago` }
+}
+
+/** A span of hours as words: "1 hour", "6 hours", "7 days". */
+function hoursText(hours: number): string {
+  if (hours >= 24 && hours % 24 === 0) {
+    const days = hours / 24
+    return days === 1 ? '24 hours' : `${days} days`
+  }
+  return hours === 1 ? '1 hour' : `${hours} hours`
+}
+
+/**
+ * The Upcoming tab's name for the window that ends `hours` after the scan
+ * and starts at `previous` hours: "Within 1 hour", "1 to 6 hours",
+ * "6 to 24 hours", "1 to 7 days".
+ */
+export function forecastWindowLabel(previous: number, hours: number): string {
+  if (previous <= 0) return `Within ${hoursText(hours)}`
+  if (hours % 24 === 0 && previous % 24 === 0 && hours > 24) {
+    return `${previous / 24} to ${hours / 24} days`
+  }
+  return `${previous} to ${hoursText(hours)}`
+}
+
+/**
+ * When a forecast item becomes cleanable, by the local clock: "today, 14:30",
+ * "tomorrow, 09:00", or "Tue 27 Oct, 14:30".
+ */
+export function cleanableFromText(time: string, now: Date): string {
+  const when = new Date(time)
+  const clock = when.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+  const midnight = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  const days = Math.round((midnight(when) - midnight(now)) / 86_400_000)
+  if (days === 0) return `today, ${clock}`
+  if (days === 1) return `tomorrow, ${clock}`
+  const day = when.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
+  return `${day}, ${clock}`
 }
 
 /** Every age a task holds, so the window can check them before saving. */

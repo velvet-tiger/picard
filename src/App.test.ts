@@ -1,15 +1,19 @@
-import { cleanup, render, waitFor } from '@testing-library/svelte'
+import { cleanup, render, screen, waitFor } from '@testing-library/svelte'
 import { mockWindows } from '@tauri-apps/api/mocks'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App.svelte'
 import css from './app.css?raw'
 import { fakeBackend } from './lib/fake-backend'
 
-/** Answers the calls App makes on load. No tab is opened, so no tab loads data. */
+/**
+ * Answers the calls App makes on load. No tab is opened unless a test sets
+ * the hash, so no tab loads data.
+ */
 function backend(appearance: () => unknown) {
   mockWindows('main')
   return fakeBackend({
     get_appearance: appearance,
+    get_last_preview: () => [],
   })
 }
 
@@ -20,6 +24,19 @@ describe('App', () => {
     cleanup()
     await new Promise((settle) => setTimeout(settle))
     delete document.documentElement.dataset.theme
+    history.replaceState(null, '', '#')
+  })
+
+  it('puts Upcoming between Clean and Settings and opens it from the hash', async () => {
+    history.replaceState(null, '', '#/upcoming')
+    backend(() => 'system')
+    render(App)
+    const tabs = screen.getAllByRole('tab').map((t) => t.textContent)
+    expect(tabs).toEqual(['Clean', 'Upcoming', 'Settings', 'About'])
+    expect(screen.getByRole('tab', { name: 'Upcoming' })).toHaveAttribute('aria-selected', 'true')
+    expect(
+      await screen.findByText('No scan yet. Press Scan on the Clean tab, then come back here.'),
+    ).toBeVisible()
   })
 
   it('applies the configured appearance when the window loads', async () => {
