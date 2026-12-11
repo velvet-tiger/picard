@@ -106,8 +106,14 @@
 //! Removal is `git worktree remove` without `--force`, so git refuses anything
 //! dirty or locked as a second guard. The exceptions are a worktree with
 //! checked-out submodules and a partly deleted one, which git removes only
-//! with `--force`. One `--force` still refuses a locked worktree. Branches are
-//! never deleted.
+//! with `--force`. One `--force` still refuses a locked worktree.
+//!
+//! Branches are kept, with one exception. Claude Code names the branch of
+//! each isolated sub-agent `worktree-agent-<id>`, and sub-agents often move
+//! their worktree off it, so these pile up. After a run removes a worktree,
+//! Picard deletes that repo's `worktree-agent-*` branches that no worktree
+//! has checked out, whose tip another local branch holds, and whose reflog
+//! has been quiet for `min_idle`. See `spent_agent_branches`.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -131,6 +137,12 @@ pub(super) const SEARCH_DEPTH: usize = 8;
 /// The largest `.git` file Picard reads. Git writes one line holding a path,
 /// so anything larger is not one of git's.
 const GIT_FILE_LIMIT: u64 = 16 * 1024;
+
+/// The ref prefix Claude Code gives the branch of each sub-agent worktree.
+const AGENT_BRANCH_PREFIX: &str = "refs/heads/worktree-agent-";
+/// `AGENT_BRANCH_PREFIX` as a `for-each-ref` pattern. A pattern without a
+/// wildcard only matches whole path components, so the `*` is needed.
+const AGENT_BRANCH_PATTERN: &str = "refs/heads/worktree-agent-*";
 
 /// Supplies the in-use list. `lsof` in the app, a fixed list in tests.
 pub type InUseSource = Arc<dyn Fn() -> Result<InUse> + Send + Sync>;
@@ -1202,7 +1214,9 @@ impl GitWorktrees {
         }
     }
 
-    fn remove_one(&self, ctx: &Ctx, in_use: &InUse, c: &Candidate) -> Result<(), String> {
+    /// Removes the worktree of `c` after checking it once more. Returns the
+    /// repo it belonged to.
+    fn remove_one(&self, ctx: &Ctx, in_use: &InUse, c: &Candidate) -> Result<PathBuf, String> {
         let canon = check_target(&c.path, ctx)?;
         ctx.refuse_kept(&canon)?;
         if in_use.contains(&c.path) {
@@ -1252,8 +1266,97 @@ impl GitWorktrees {
         if let Err(e) = self.git.output(&repo, &["worktree", "prune"]) {
             log::warn!("{}: worktree prune failed: {e:#}", repo.display());
         }
-        Ok(())
+        Ok(repo)
     }
+
+    /// The `worktree-agent-*` branches of `repo` that are safe to delete, as
+    /// (full ref name, tip) pairs. Only reads. A branch qualifies when no
+    /// worktree has it checked out, a local branch outside the
+    /// `worktree-agent-*` set holds its tip, and
+    /// its newest reflog entry is at least `min_idle` before `now`. A branch
+    /// without a reflog is kept, because its age is unknown. The age check
+    /// keeps a branch Claude Code has just made for a new worktree.
+    fn spent_agent_branches(&self, repo: &Path, now: SystemTime) -> Result<Vec<(String, String)>> {
+        let checked_out: HashSet<String> = self
+            .worktrees(repo)?
+            .into_iter()
+            .filter_map(|w| w.branch)
+            .map(|b| format!("refs/heads/{b}"))
+            .collect();
+        let raw = self.git.output(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%09%(objectname)%09%(symref)",
+                AGENT_BRANCH_PATTERN,
+            ],
+        )?;
+        let mut spent = Vec::new();
+        for line in raw.lines() {
+            let mut parts = line.split('\t');
+            let (Some(name), Some(tip), Some("")) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if checked_out.contains(name) || !name.starts_with(AGENT_BRANCH_PREFIX) {
+                continue;
+            }
+            let holders = self.git.output(
+                repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "--contains",
+                    tip,
+                    "refs/heads/",
+                ],
+            )?;
+            // Another agent branch does not count. Two of them at one
+            // unmerged commit would each vouch for the other, and both go.
+            if !holders.lines().any(|h| !h.starts_with(AGENT_BRANCH_PREFIX)) {
+                continue;
+            }
+            let newest = self.git.output(
+                repo,
+                &["log", "-g", "-n1", "--date=unix", "--format=%gd", name],
+            )?;
+            let quiet = reflog_time(&newest)
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|idle| idle >= self.min_idle);
+            if quiet {
+                spent.push((name.to_string(), tip.to_string()));
+            }
+        }
+        Ok(spent)
+    }
+
+    /// Deletes the spent agent branches of `repo`. Each delete names the tip
+    /// it was judged at, so git refuses one that moved since. Failures are
+    /// logged, because the worktree removal that led here already succeeded.
+    fn sweep_agent_branches(&self, repo: &Path, now: SystemTime) {
+        let spent = match self.spent_agent_branches(repo, now) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("{}: cannot list agent branches: {e:#}", repo.display());
+                return;
+            }
+        };
+        for (name, tip) in spent {
+            match self.git.output(repo, &["update-ref", "-d", &name, &tip]) {
+                // The tip is logged so `git branch <name> <tip>` can restore it.
+                Ok(_) => log::info!("{}: deleted branch {name} at {tip}", repo.display()),
+                Err(e) => log::warn!("{}: not deleting {name}: {e:#}", repo.display()),
+            }
+        }
+    }
+}
+
+/// The time in a `log -g --date=unix --format=%gd` line, such as
+/// `worktree-agent-x@{1577836800}`. `None` for an empty or unexpected line.
+fn reflog_time(line: &str) -> Option<SystemTime> {
+    let (_, rest) = line.trim_end().rsplit_once("@{")?;
+    let secs: u64 = rest.strip_suffix('}')?.parse().ok()?;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
 }
 
 impl CleanupTask for GitWorktrees {
@@ -1316,13 +1419,15 @@ impl CleanupTask for GitWorktrees {
                 return report;
             }
         };
+        let mut swept = std::collections::BTreeSet::new();
         for c in candidates {
             if !ctx.volume_present() {
                 report.halted = Some("the volume is no longer mounted".to_string());
                 break;
             }
             match self.remove_one(ctx, &in_use, c) {
-                Ok(()) => {
+                Ok(repo) => {
+                    swept.insert(repo);
                     log::info!("removed worktree {} ({} bytes)", c.path.display(), c.bytes);
                     report.removed.push(Removed {
                         path: c.path.clone(),
@@ -1333,6 +1438,11 @@ impl CleanupTask for GitWorktrees {
                     log::warn!("not removing worktree {}: {why}", c.path.display());
                     report.failed.push((c.path.clone(), why));
                 }
+            }
+        }
+        if report.halted.is_none() {
+            for repo in &swept {
+                self.sweep_agent_branches(repo, ctx.now);
             }
         }
         report
@@ -1978,6 +2088,105 @@ mod tests {
             git(&r, &["branch", "--list", "done"]).contains("done"),
             "branch must survive"
         );
+    }
+
+    /// Runs git for fixture setup with an old date, so ref updates it makes
+    /// get reflog entries from 2020.
+    fn git_in_2020(dir: &Path, args: &[&str]) -> String {
+        let out = git_command(dir, args)
+            .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn removing_a_worktree_deletes_only_spent_agent_branches() {
+        let fx = Fixture::new(&[]);
+        let r = repo(&fx);
+        let wt = worktree(&r, "done");
+        git(&r, &["branch", "other", "done"]);
+        age(&fx, &wt, 1);
+
+        git_in_2020(&r, &["branch", "worktree-agent-spent"]);
+        git_in_2020(&r, &["branch", "keep-me"]);
+        git(&r, &["branch", "worktree-agent-new"]);
+        let own = git(
+            &r,
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "own"],
+        );
+        git_in_2020(
+            &r,
+            &["update-ref", "refs/heads/worktree-agent-own", own.trim()],
+        );
+        // Two agent branches at one commit that no other branch holds.
+        git_in_2020(
+            &r,
+            &["update-ref", "refs/heads/worktree-agent-twin", own.trim()],
+        );
+        let live = r.join(".claude/worktrees/agent-live");
+        git_in_2020(
+            &r,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "worktree-agent-live",
+                live.to_str().unwrap(),
+            ],
+        );
+
+        let t = task(14, vec![]);
+        let ctx = fx.ctx();
+        let found = t.scan(&ctx).unwrap();
+        assert_eq!(names(&found), vec!["done"]);
+        let report = t.run(&ctx, &found);
+        assert_eq!(report.removed.len(), 1, "{report:?}");
+
+        let left = git(&r, &["branch", "--format=%(refname:short)"]);
+        let mut left: Vec<&str> = left.lines().collect();
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            vec![
+                "done",
+                "keep-me",
+                "main",
+                "other",
+                "worktree-agent-live",
+                "worktree-agent-new",
+                "worktree-agent-own",
+                "worktree-agent-twin",
+            ]
+        );
+    }
+
+    #[test]
+    fn agent_branches_stay_when_no_worktree_is_removed() {
+        let fx = Fixture::new(&[]);
+        let r = repo(&fx);
+        git_in_2020(&r, &["branch", "worktree-agent-spent"]);
+        let t = task(14, vec![]);
+        let ctx = fx.ctx();
+        let report = t.run(&ctx, &[]);
+        assert!(report.removed.is_empty());
+        assert!(git(&r, &["branch", "--list", "worktree-agent-spent"]).contains("spent"));
+    }
+
+    #[test]
+    fn reflog_time_reads_unix_dates() {
+        assert_eq!(
+            reflog_time("worktree-agent-x@{1577836800}\n"),
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_577_836_800))
+        );
+        assert_eq!(reflog_time(""), None);
+        assert_eq!(reflog_time("worktree-agent-x@{2 days ago}"), None);
     }
 
     /// A worktree on a branch that `main` also holds, aged 20 days, with

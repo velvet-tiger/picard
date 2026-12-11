@@ -6,6 +6,10 @@ All notable changes to Picard are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- When a run removes a git worktree, Picard also deletes that repo's leftover Claude Code `worktree-agent-*` branches. It deletes one only when no worktree has it checked out, a local branch that is not another `worktree-agent-*` branch holds its tip, and it has been quiet for `min_idle`. Other branches are never deleted. The log records each deleted branch with its tip.
+
 ## [1.3.0] - 2026-12-04
 
 ### Added
