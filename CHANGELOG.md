@@ -6,6 +6,8 @@ All notable changes to Picard are recorded here. The format follows
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-13
+
 ### Changed
 
 - When a run removes a git worktree, Picard also deletes that repo's leftover Claude Code `worktree-agent-*` branches. It deletes one only when no worktree has it checked out, a local branch that is not another `worktree-agent-*` branch holds its tip, and it has been quiet for `min_idle`. Other branches are never deleted. The log records each deleted branch with its tip.
@@ -278,6 +280,7 @@ and removes build output and finished work when a drive runs low.
 - Disk image volume test (a918137).
 - Vitest tests for `api.ts`, Preview and Settings (5eeb28a).
 
+[1.4.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.4.0
 [1.3.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.3.0
 [1.2.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.2.0
 [1.1.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.1.0
