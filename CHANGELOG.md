@@ -6,6 +6,8 @@ All notable changes to Picard are recorded here. The format follows
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-14
+
 ### Fixed
 
 - A git worktree whose only changes are untracked agent config, such as the `.claude/`, `.agents/`, `.mcp.json` and `CLAUDE.md` files Automatic writes into every worktree, is now cleaned like a clean one. Before, Picard kept it as uncommitted work for ever. Each untracked file must be under an `activity_ignore` name and identical to the same file in the main checkout. A file found only in the worktree, a file whose content differs, an edit to a tracked file, and a git repo inside those folders still keep the worktree.
@@ -284,6 +286,7 @@ and removes build output and finished work when a drive runs low.
 - Disk image volume test (a918137).
 - Vitest tests for `api.ts`, Preview and Settings (5eeb28a).
 
+[1.4.1]: https://github.com/velvet-tiger/picard/releases/tag/v1.4.1
 [1.4.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.4.0
 [1.3.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.3.0
 [1.2.0]: https://github.com/velvet-tiger/picard/releases/tag/v1.2.0
