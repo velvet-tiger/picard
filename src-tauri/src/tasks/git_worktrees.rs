@@ -12,7 +12,8 @@
 //! - each of its own refs, under `refs/worktree/` and `refs/bisect/`, points
 //!   at a commit that another local branch holds. Removal deletes them.
 //! - `git status --porcelain` is empty, so nothing uncommitted or untracked.
-//!   The one exception is a partly deleted worktree, described below.
+//!   The exceptions are a partly deleted worktree and one that holds only
+//!   untracked agent config, both described below.
 //! - any checked-out submodule is clean and holds no commit missing from its
 //!   remote branches (`GitCmd::unsafe_to_inspect`)
 //! - it is done and the folder has been idle for `min_idle`, or it waits and
@@ -90,6 +91,23 @@
 //! A person can also be deleting files on purpose, so it always waits for
 //! `stale_after`, and the folder mtimes that record a deletion count towards
 //! its idle time. Its reason starts with "partly deleted".
+//!
+//! A worktree whose status lists only untracked copies of the main
+//! checkout's agent config holds only agent config. Tools such as Automatic
+//! write the same config into every worktree, and the repo's `.gitignore` at
+//! the worktree's commit may not cover it. Each status line must be untracked
+//! (`??`), and the first part of its path must be one of the `activity_ignore`
+//! names, the same list that never counts as activity. Each path must also
+//! exist in the main checkout with the same content: the same bytes for a
+//! file, and for a symlink the same target or the same place inside its own
+//! checkout. A name alone is not enough, because
+//! a person can draft real work there, such as a new skill, and the idle time
+//! skips those names. A file found only in the worktree, a tracked file that
+//! was edited, and a nested repo or worktree (listed as a folder with a
+//! trailing `/`) all keep the worktree. Its commits are judged by the rules
+//! above. Git refuses it, so Picard removes it with `--force`, after the same
+//! late status check as a partly deleted one. Its reason ends with "holds
+//! only agent config".
 //!
 //! Picard also looks for broken worktrees: folders whose `.git` file names a
 //! worktree record that no longer exists. A failed removal leaves one. Git
@@ -198,6 +216,9 @@ enum Tree {
     /// The root `.gitignore` is deleted, and untracked entries show. See
     /// `lost_its_gitignore`. It is reported, and never removed.
     GitignoreLost,
+    /// Untracked copies of the main checkout's agent config and nothing
+    /// else. See `copies_of_main_config`.
+    AgentConfig,
 }
 
 /// What a scan decided about one worktree.
@@ -215,7 +236,9 @@ impl Standing {
     /// waits for `stale_after`, however done it is. An unsafe one stays unsafe.
     fn with_tree(self, tree: Tree) -> Standing {
         match (tree, self) {
-            (Tree::Clean, standing) | (_, standing @ Standing::Unsafe) => standing,
+            (Tree::Clean | Tree::AgentConfig, standing) | (_, standing @ Standing::Unsafe) => {
+                standing
+            }
             (Tree::PartlyDeleted, _) => Standing::Elsewhere(Wait::PartlyDeleted),
             (Tree::GitignoreLost, _) => Standing::Unsafe,
         }
@@ -350,22 +373,27 @@ impl GitWorktrees {
         ctx: &Ctx,
         in_use: &InUse,
     ) -> Result<Assessed> {
-        let tree = match self.inspectable(state, wt, ctx, in_use)? {
+        let tree = match self.inspectable(repo, state, wt, ctx, in_use)? {
             Some(Tree::GitignoreLost) => return Ok(Assessed::GitignoreLost),
             Some(tree) => tree,
             None => return Ok(Assessed::Kept),
         };
         // `standing` logs why a worktree is unsafe.
         let standing = self.standing(repo, state, wt)?.with_tree(tree);
-        Ok(self
-            .reason(&standing, wt, ctx)
-            .map_or(Assessed::Kept, |(why, at)| Assessed::Candidate(why, at)))
+        Ok(match self.reason(&standing, wt, ctx) {
+            Some((why, at)) if tree == Tree::AgentConfig => {
+                Assessed::Candidate(format!("{why}{AGENT_CONFIG_NOTE}"), at)
+            }
+            Some((why, at)) => Assessed::Candidate(why, at),
+            None => Assessed::Kept,
+        })
     }
 
     /// What is in the worktree, if nothing about the worktree itself rules
     /// it out, before its commits are judged. Logs why it is ruled out.
     fn inspectable(
         &self,
+        repo: &Path,
         state: &RepoState,
         wt: &WorktreeEntry,
         ctx: &Ctx,
@@ -406,6 +434,9 @@ impl GitWorktrees {
         }
         if lost_its_gitignore(&status) {
             return Ok(Some(Tree::GitignoreLost));
+        }
+        if copies_of_main_config(&status, &ctx.not_activity, &wt.path, repo) {
+            return Ok(Some(Tree::AgentConfig));
         }
         log::debug!("worktree {}: has uncommitted changes", wt.path.display());
         Ok(None)
@@ -1189,28 +1220,41 @@ impl GitWorktrees {
         }
     }
 
-    /// Refuses removal if `c`'s status is not what its kind allows: nothing
-    /// for a clean worktree, and only deleted files for a partly deleted one.
-    /// The `.git` file must be there too. Without it, git run in the folder
-    /// finds the enclosing repo and reports on that one instead.
-    fn status_allows_removal(&self, c: &Candidate) -> Result<(), String> {
+    /// What `c`'s status shows, or why that refuses removal. A partly
+    /// deleted worktree must list only deleted files. Any other must list
+    /// nothing, or only untracked copies of agent config in `main`, the
+    /// repo's main checkout. See `copies_of_main_config`. Both of
+    /// those kinds need `--force`, so the `.git` file must be there too.
+    /// Without it, git run in the folder finds the enclosing repo and reports
+    /// on that one instead.
+    fn status_allows_removal(
+        &self,
+        c: &Candidate,
+        agent_config: &[String],
+        main: &Path,
+    ) -> Result<Tree, String> {
         let status = self.git.output(&c.path, SAFETY_STATUS).map_err(err_text)?;
-        if !is_partly_deleted(c) {
-            return match status.trim() {
-                "" => Ok(()),
-                _ => Err("now has uncommitted changes".to_string()),
-            };
+        let partly_deleted = is_partly_deleted(c);
+        if !partly_deleted && status.trim().is_empty() {
+            return Ok(Tree::Clean);
         }
         if !is_file(&c.path.join(".git")) {
             return Err("no longer has its .git file".to_string());
         }
-        if !deletions_only(&status) {
-            return Err("no longer only has deleted files".to_string());
-        }
+        let tree = if partly_deleted {
+            if !deletions_only(&status) {
+                return Err("no longer only has deleted files".to_string());
+            }
+            Tree::PartlyDeleted
+        } else if copies_of_main_config(&status, agent_config, &c.path, main) {
+            Tree::AgentConfig
+        } else {
+            return Err("now has uncommitted changes".to_string());
+        };
         // `--force` deletes anything `status` cannot see.
         match self.git.hidden_changes(&c.path).map_err(err_text)? {
             Some(why) => Err(why),
-            None => Ok(()),
+            None => Ok(tree),
         }
     }
 
@@ -1226,15 +1270,18 @@ impl GitWorktrees {
         // stand in for git's own, which refuses every worktree with submodules.
         // Read before those checks: if submodules appear after it, plain
         // `worktree remove` refuses, so a late change cannot earn `--force`.
-        // A partly deleted worktree always gets `--force`, so it reads this
-        // again at the end.
+        // A partly deleted worktree, or one with only agent config, gets
+        // `--force`, so it reads this again at the end.
         let stores = self.git.has_submodule_stores(&c.path).map_err(err_text)?;
         let partly_deleted = is_partly_deleted(c);
         if let Some(why) = self.git.unsafe_to_inspect(&c.path).map_err(err_text)? {
             return Err(why);
         }
-        self.status_allows_removal(c)?;
         let repo = self.repo_of(&c.path).map_err(err_text)?;
+        let tree = self.status_allows_removal(c, &ctx.not_activity, &repo)?;
+        // Decided before the late checks: a worktree that was clean here and
+        // gains agent config later is refused by plain `worktree remove`.
+        let forced = partly_deleted || tree == Tree::AgentConfig;
         let wt = self.recheck(&repo, c, &canon)?;
         if partly_deleted {
             self.stale_after_passed(c, ctx)?;
@@ -1243,16 +1290,16 @@ impl GitWorktrees {
             return Err("changed since the run started".to_string());
         }
         self.head_unmoved(&wt)?;
-        if partly_deleted {
+        if forced {
             // `--force` turns off git's own check for changes, so this is
             // the last thing that can see one. It runs as late as it can.
-            self.status_allows_removal(c)?;
+            self.status_allows_removal(c, &ctx.not_activity, &repo)?;
             if self.git.has_submodule_stores(&c.path).map_err(err_text)? != stores {
                 return Err("its submodule repositories changed".to_string());
             }
         }
         self.git
-            .remove_worktree(&repo, &c.path, stores || partly_deleted)
+            .remove_worktree(&repo, &c.path, stores || forced)
             .map_err(err_text)?;
         if wt.branch.is_none() {
             // No branch holds a detached worktree's own commits. Logging HEAD
@@ -1705,6 +1752,83 @@ pub(super) fn written_since(dir: &Path, since: SystemTime, skip_build: bool) -> 
 /// is one entry.
 fn deletions_only(status: &str) -> bool {
     !status.is_empty() && status.lines().all(|line| line.starts_with(" D "))
+}
+
+/// Ends the candidate reason of a worktree that holds only agent config.
+const AGENT_CONFIG_NOTE: &str = ", holds only agent config";
+
+/// The paths `status`, from `SAFETY_STATUS`, lists if it lists at least one
+/// entry and each is an untracked file whose path starts with one of
+/// `names`, such as `?? .claude/rules/a.md` or `?? CLAUDE.md`. `names` are
+/// single file and folder names (`activity_ignore`). A path ending in `/` is
+/// a nested repo or worktree, which git lists as a folder rather than its
+/// files, so it never matches. Neither does a quoted path, which this does
+/// not unquote. None if any line fails.
+fn untracked_agent_paths<'a>(status: &'a str, names: &[String]) -> Option<Vec<&'a str>> {
+    let config_path = |line: &'a str| {
+        line.strip_prefix("?? ").filter(|path| {
+            !path.starts_with('"')
+                && !path.ends_with('/')
+                && path
+                    .split('/')
+                    .next()
+                    .is_some_and(|top| names.iter().any(|n| n == top))
+        })
+    };
+    let paths: Option<Vec<&str>> = status.lines().map(config_path).collect();
+    paths.filter(|p| !p.is_empty())
+}
+
+/// True if every entry `status` lists is untracked agent config (see
+/// `untracked_agent_paths`) and has a copy in `main`, the main checkout:
+/// the same path with the same content. Reads both files.
+fn copies_of_main_config(status: &str, names: &[String], worktree: &Path, main: &Path) -> bool {
+    untracked_agent_paths(status, names).is_some_and(|paths| {
+        paths
+            .iter()
+            .all(|rel| same_entry(worktree, main, Path::new(rel)))
+    })
+}
+
+/// True if `rel` in checkout `a_root` and `rel` in checkout `b_root` are
+/// both regular files with the same bytes, or both symlinks to the same
+/// place. Symlinks are not followed. Two link targets are the same if they
+/// are equal, or if each points to the same path inside its own checkout:
+/// Automatic links `.claude/skills/x` to `<checkout>/.agents/skills/x` with
+/// an absolute path. Anything else, or an entry that cannot be read, is false.
+fn same_entry(a_root: &Path, b_root: &Path, rel: &Path) -> bool {
+    let (a, b) = (a_root.join(rel), b_root.join(rel));
+    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(&a), std::fs::symlink_metadata(&b)) else {
+        return false;
+    };
+    if ma.file_type().is_symlink() && mb.file_type().is_symlink() {
+        let (Ok(ta), Ok(tb)) = (std::fs::read_link(&a), std::fs::read_link(&b)) else {
+            return false;
+        };
+        // The link's own path is kept, so resolve its folder: `/var` and
+        // `/private/var` name the same checkout. The link is not followed.
+        let inside = |target: &Path, root: &Path| {
+            target
+                .strip_prefix(root)
+                .map(Path::to_path_buf)
+                .ok()
+                .or_else(|| {
+                    let folder = target.parent()?.canonicalize().ok()?;
+                    let resolved = folder.join(target.file_name()?);
+                    let root = root.canonicalize().ok()?;
+                    resolved.strip_prefix(root).map(Path::to_path_buf).ok()
+                })
+        };
+        return ta == tb
+            || matches!(
+                (inside(&ta, a_root), inside(&tb, b_root)),
+                (Some(ra), Some(rb)) if ra == rb
+            );
+    }
+    if !(ma.is_file() && mb.is_file()) || ma.len() != mb.len() {
+        return false;
+    }
+    matches!((std::fs::read(&a), std::fs::read(&b)), (Ok(da), Ok(db)) if da == db)
 }
 
 /// What to tell the user about a worktree `lost_its_gitignore` matches.
@@ -3043,6 +3167,239 @@ mod tests {
         ] {
             assert!(!deletions_only(other), "{other:?}");
         }
+    }
+
+    #[test]
+    fn lists_untracked_files_under_agent_names() {
+        let names: Vec<String> = [".claude", ".mcp.json", "CLAUDE.md"]
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(
+            untracked_agent_paths(
+                "?? .claude/rules/a.md\n?? .mcp.json\n?? CLAUDE.md\n",
+                &names
+            ),
+            Some(vec![".claude/rules/a.md", ".mcp.json", "CLAUDE.md"])
+        );
+        for other in [
+            "",
+            "\n",
+            " M CLAUDE.md\n",
+            "A  CLAUDE.md\n",
+            "?? .claude/rules/a.md\n?? notes.txt\n",
+            "?? .claude/worktrees/nested/\n",
+            "?? \".claude/a\\nb\"\n",
+            "?? .claudex/a\n",
+            "?? src/.claude/a\n",
+            "?? .mcp.json\n\n",
+        ] {
+            assert_eq!(untracked_agent_paths(other, &names), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn same_entry_compares_bytes_and_symlink_targets() {
+        let d = tempfile::tempdir().unwrap();
+        let (wa, wb) = (d.path().join("wa"), d.path().join("wb"));
+        std::fs::create_dir_all(&wa).unwrap();
+        std::fs::create_dir_all(&wb).unwrap();
+        let both = |rel: &str, a: &dyn Fn(&Path), b: &dyn Fn(&Path)| {
+            a(&wa.join(rel));
+            b(&wb.join(rel));
+            same_entry(&wa, &wb, Path::new(rel))
+        };
+        let write = |text: &'static str| move |p: &Path| std::fs::write(p, text).unwrap();
+        let link = |to: PathBuf| move |p: &Path| std::os::unix::fs::symlink(&to, p).unwrap();
+        let dir = |p: &Path| std::fs::create_dir(p).unwrap();
+        let none = |_: &Path| {};
+        assert!(both("same", &write("x"), &write("x")));
+        assert!(!both("bytes", &write("x"), &write("y")));
+        assert!(!both("missing", &write("x"), &none));
+        assert!(!both("dir", &dir, &dir));
+        assert!(both("l1", &link("/s".into()), &link("/s".into())));
+        assert!(!both("l2", &link("/s".into()), &link("/t".into())));
+        assert!(both(
+            "own",
+            &link(wa.join(".agents/x")),
+            &link(wb.join(".agents/x"))
+        ));
+        assert!(!both(
+            "cross",
+            &link(wa.join(".agents/x")),
+            &link(wb.join(".agents/y"))
+        ));
+        std::fs::write(wa.join("target"), "x").unwrap();
+        assert!(
+            !both("followed", &link(wa.join("target")), &write("x")),
+            "symlinks are not followed"
+        );
+    }
+
+    /// Writes the config Automatic puts into every checkout, none of which
+    /// the repo ignores, into `dir`.
+    fn add_agent_config(dir: &Path) {
+        for sub in [".agents/skills", ".claude/rules", ".codex", ".cursor"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for file in [
+            ".claude/rules/r.md",
+            ".codex/config.toml",
+            ".cursor/mcp.json",
+            ".mcp.json",
+            "CLAUDE.md",
+        ] {
+            std::fs::write(dir.join(file), "generated").unwrap();
+        }
+        std::os::unix::fs::symlink("/opt/skills/a", dir.join(".agents/skills/a")).unwrap();
+        // Automatic links each skill to its own checkout's copy, by absolute
+        // path. Not canonical, as Automatic writes the path it was given.
+        std::fs::create_dir_all(dir.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink(dir.join(".agents/skills/a"), dir.join(".claude/skills/a"))
+            .unwrap();
+    }
+
+    /// A done worktree, aged 2 days, holding the same agent config as the
+    /// main checkout `r`.
+    fn done_with_agent_config(fx: &Fixture, r: &Path) -> PathBuf {
+        let wt = worktree(r, "done");
+        git(r, &["branch", "other", "done"]);
+        add_agent_config(r);
+        add_agent_config(&wt);
+        age(fx, &wt, 2);
+        wt
+    }
+
+    #[test]
+    fn a_done_worktree_holding_only_main_agent_config_goes() {
+        let fx = Fixture::new(&[]);
+        let r = repo(&fx);
+        let wt = done_with_agent_config(&fx, &r);
+        let t = task(14, vec![]);
+        let ctx = fx.ctx();
+        let found = t.scan(&ctx).unwrap();
+        assert_eq!(names(&found), vec!["done"]);
+        assert!(
+            found[0].reason.ends_with(", holds only agent config"),
+            "{}",
+            found[0].reason
+        );
+        let report = t.run(&ctx, &found);
+        assert_eq!(report.removed.len(), 1, "{report:?}");
+        assert!(!wt.exists());
+    }
+
+    /// Each of these is work, or could hide work, so the worktree stays.
+    /// The agent config files are written after the worktree is aged, so a
+    /// fresh draft there is kept even though its mtime does not count.
+    #[test]
+    fn agent_config_without_an_identical_main_copy_keeps_the_worktree() {
+        let draft = |wt: &Path| {
+            std::fs::create_dir_all(wt.join(".claude/skills/mine")).unwrap();
+            std::fs::write(wt.join(".claude/skills/mine/SKILL.md"), "draft").unwrap();
+        };
+        let edited_copy = |wt: &Path| std::fs::write(wt.join("CLAUDE.md"), "mine").unwrap();
+        let other_symlink = |wt: &Path| {
+            std::fs::remove_file(wt.join(".agents/skills/a")).unwrap();
+            std::os::unix::fs::symlink("/mine", wt.join(".agents/skills/a")).unwrap();
+        };
+        let bare_repo = |wt: &Path| {
+            let stash = wt.join(".claude/stash.git");
+            git(wt, &["init", "-q", "--bare", stash.to_str().unwrap()]);
+            git(
+                wt,
+                &[
+                    "push",
+                    "-q",
+                    stash.to_str().unwrap(),
+                    "HEAD:refs/heads/precious",
+                ],
+            );
+        };
+        let other_file = |wt: &Path| std::fs::write(wt.join("notes.txt"), "mine").unwrap();
+        let edited_tracked = |wt: &Path| std::fs::write(wt.join("README"), "edited").unwrap();
+        for change in [
+            &draft as &dyn Fn(&Path),
+            &edited_copy,
+            &other_symlink,
+            &bare_repo,
+            &other_file,
+            &edited_tracked,
+        ] {
+            let fx = Fixture::new(&[]);
+            let r = repo(&fx);
+            let wt = done_with_agent_config(&fx, &r);
+            change(&wt);
+            let found = task(14, vec![]).scan(&fx.ctx()).unwrap();
+            assert!(found.is_empty(), "{found:?}");
+        }
+    }
+
+    /// The agent config rule only relaxes the status check. Commits that no
+    /// other branch holds still keep the worktree.
+    #[test]
+    fn agent_config_does_not_excuse_unheld_commits() {
+        let fx = Fixture::new(&[]);
+        let r = repo(&fx);
+        let wt = worktree(&r, "work");
+        commit(&wt, "mine");
+        add_agent_config(&r);
+        add_agent_config(&wt);
+        age(&fx, &wt, 2);
+        assert!(task(14, vec![]).scan(&fx.ctx()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_change_between_scan_and_removal_keeps_an_agent_config_worktree() {
+        let fx = Fixture::new(&[]);
+        let r = repo(&fx);
+        let wt = done_with_agent_config(&fx, &r);
+        let t = task(14, vec![]);
+        let ctx = fx.ctx();
+        let found = t.scan(&ctx).unwrap();
+        assert_eq!(names(&found), vec!["done"]);
+        std::fs::write(wt.join(".claude/rules/r.md"), "mine").unwrap();
+        age(&fx, &wt, 2);
+        let report = t.run(&ctx, &found);
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert_eq!(report.failed[0].1, "now has uncommitted changes");
+        assert!(wt.exists());
+    }
+
+    /// An edit made after every other check must still stop the `--force`.
+    #[test]
+    fn the_last_status_before_forcing_out_agent_config_stops_it() {
+        let fx = Fixture::new(&[]);
+        let r = repo(&fx);
+        let wt = done_with_agent_config(&fx, &r);
+        let armed = fx.dir.path().join("armed");
+        let edit = format!("echo mine > '{}'", wt.join("notes.txt").display());
+        let used = InUse::from_cwds(vec![]);
+        let t = GitWorktrees::new(
+            git_with_hook(fx.dir.path(), "status", 2, &armed, &edit),
+            days(14),
+            Duration::from_secs(30 * 60),
+            Arc::new(move || Ok(used.clone())),
+        );
+        let ctx = fx.ctx();
+        let found = t.scan(&ctx).unwrap();
+        assert_eq!(names(&found), vec!["done"]);
+        std::fs::write(&armed, "").unwrap();
+        let report = t.run(&ctx, &found);
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert_eq!(report.failed[0].1, "now has uncommitted changes");
+        assert!(wt.join("notes.txt").exists());
+    }
+
+    /// A user's `activity_ignore` list replaces the defaults here too.
+    #[test]
+    fn agent_config_names_come_from_activity_ignore() {
+        let fx = Fixture::new(&[]);
+        let r = repo(&fx);
+        done_with_agent_config(&fx, &r);
+        let mut ctx = fx.ctx();
+        ctx.not_activity = vec![".claude".to_string()];
+        assert!(task(14, vec![]).scan(&ctx).unwrap().is_empty());
     }
 
     #[test]

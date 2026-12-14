@@ -6,6 +6,10 @@ All notable changes to Picard are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A git worktree whose only changes are untracked agent config, such as the `.claude/`, `.agents/`, `.mcp.json` and `CLAUDE.md` files Automatic writes into every worktree, is now cleaned like a clean one. Before, Picard kept it as uncommitted work for ever. Each untracked file must be under an `activity_ignore` name and identical to the same file in the main checkout. A file found only in the worktree, a file whose content differs, an edit to a tracked file, and a git repo inside those folders still keep the worktree.
+
 ## [1.4.0] - 2026-12-13
 
 ### Changed
